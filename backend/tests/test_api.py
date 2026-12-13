@@ -5,10 +5,11 @@ from decimal import Decimal
 from pathlib import Path
 import tempfile
 import unittest
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import httpx
+import pymupdf
 
 from app.core.config import Settings
 from app.main import create_app
@@ -222,6 +223,81 @@ class TestFastAPIBackend(unittest.TestCase):
         # Assess missing claim -> 404
         missing_assess = self.client.post(f"/api/v1/claims/{uuid4()}/assess")
         self.assertEqual(missing_assess.status_code, 404)
+
+    def test_uploaded_document_is_processed_during_assessment(self) -> None:
+        created = self._create_sample_claim("SYN-API-DI-001")
+        claim_id = created["claim_id"]
+
+        # Generate a real PDF in memory.
+        pdf = pymupdf.open()
+        page = pdf.new_page()
+        page.insert_text(
+            (72, 72),
+            "Synthetic Care Hospital\n"
+            "Patient: SYN-PAT-8001\n"
+            "Claim document for integration testing.",
+        )
+        pdf_bytes = pdf.tobytes()
+        pdf.close()
+
+        # Upload the PDF.
+        upload_resp = self.client.post(
+            f"/api/v1/claims/{claim_id}/documents",
+            data={"document_type": "other"},
+            files={
+                "file": (
+                    "integration_test.pdf",
+                    pdf_bytes,
+                    "application/pdf",
+                )
+            },
+        )
+        self.assertEqual(upload_resp.status_code, 201, upload_resp.text)
+
+        document_id = upload_resp.json()["document"]["document_id"]
+
+        # Run the actual assessment endpoint.
+        assess_resp = self.client.post(
+            f"/api/v1/claims/{claim_id}/assess"
+        )
+        self.assertEqual(assess_resp.status_code, 200, assess_resp.text)
+
+        body = assess_resp.json()
+
+        # Verify the real Document Intelligence runner executed.
+        self.assertEqual(
+            body["agent_statuses"]["document_intelligence"]["status"],
+            "completed_with_warnings",
+        )
+        # Verify the real Medical Verification runner executed.
+        self.assertIn("medical_verification", body["agent_statuses"])
+        self.assertIn(
+            body["agent_statuses"]["medical_verification"]["status"],
+            ("completed", "completed_with_warnings"),
+        )
+
+        # Verify extracted document data was saved.
+        final_state = self.app.state.repository.get_assessment_state(
+            UUID(claim_id)
+        )
+        self.assertIsNotNone(final_state)
+
+        # Verify Medical Verification results were saved.
+        self.assertIsInstance(final_state["medical_verification"], dict)
+
+        extracted = final_state["extracted_documents"]
+        self.assertIn(document_id, extracted)
+
+        document_result = extracted[document_id]
+        self.assertEqual(document_result["status"], "parsed_with_warnings")
+        self.assertIn(
+            "Synthetic Care Hospital",
+            document_result["pages"][0]["text"],
+        )
+        self.assertEqual(
+            document_result["pages"][0]["extraction_method"],
+            "pymupdf",
+        )
 
     def test_failed_agent_is_handled_explicitly(self) -> None:
         async def failing_medical_agent(_state: ClaimState) -> dict:
