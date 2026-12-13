@@ -1,21 +1,23 @@
-"""Document storage abstraction and temporary local filesystem backend.
+"""Document storage abstraction, temporary local storage, and Supabase Storage backend.
 
 IMPORTANT: LocalTemporaryStorage is strictly for local development and testing.
 Uploaded files are stored temporarily outside the public frontend directory
 (under backend/tmp/uploads) and are NOT durable production persistence.
-Production deployments should use Supabase Storage.
+Production deployments should use Supabase Storage via SupabaseDocumentStorage.
 """
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import re
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from app.core.config import Settings
 from app.core.exceptions import (
     DocumentTooLargeError,
     DocumentValidationError,
+    MediClaimError,
     UnsupportedDocumentTypeError,
 )
 
@@ -46,6 +48,12 @@ class StoredDocumentResult:
     mime_type: str
     size_bytes: int
     storage_mode: str
+    file_hash: str = ""
+
+
+def compute_sha256(content: bytes) -> str:
+    """Return the lowercase SHA-256 hex digest of raw document bytes."""
+    return hashlib.sha256(content).hexdigest()
 
 
 class DocumentStorageBackend(Protocol):
@@ -164,4 +172,105 @@ class LocalTemporaryStorage:
             mime_type=mime_type,
             size_bytes=len(content),
             storage_mode="local_temporary",
+            file_hash=compute_sha256(content),
         )
+
+    def read_document(self, storage_path: str) -> bytes:
+        """Read bytes for a previously stored local document safely."""
+        if not storage_path or storage_path.startswith("/"):
+            raise DocumentValidationError("Invalid local storage path.")
+        candidate = (self._base_dir / storage_path).resolve()
+        if self._base_dir not in candidate.parents or not candidate.is_file():
+            raise DocumentValidationError(
+                f"Stored document '{storage_path}' was not found."
+            )
+        return candidate.read_bytes()
+
+
+class SupabaseDocumentStorage:
+    """Durable object storage backend backed by Supabase Storage."""
+
+    def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
+        self._settings = settings
+        self._bucket = settings.supabase_storage_bucket.strip() or "claim-documents"
+        self._client = client
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from app.database.supabase_repository import create_supabase_client
+
+            self._client = create_supabase_client(self._settings)
+        return self._client
+
+    @staticmethod
+    def _normalize_storage_path(storage_path: str) -> str:
+        cleaned = storage_path.strip().lstrip("/")
+        if not cleaned or ".." in Path(cleaned).parts:
+            raise DocumentValidationError("Invalid Supabase storage path.")
+        return cleaned
+
+    def save_document(
+        self,
+        *,
+        claim_id: UUID,
+        original_filename: str | None,
+        content_type: str | None,
+        content: bytes,
+    ) -> StoredDocumentResult:
+        safe_name, mime_type = validate_uploaded_document(
+            original_filename=original_filename,
+            content_type=content_type,
+            content=content,
+            settings=self._settings,
+        )
+        file_hash = compute_sha256(content)
+        storage_path = f"{claim_id}/{uuid4().hex}_{safe_name}"
+
+        try:
+            client = self._get_client()
+            client.storage.from_(self._bucket).upload(
+                path=storage_path,
+                file=content,
+                file_options={"content-type": mime_type, "upsert": "false"},
+            )
+        except MediClaimError:
+            raise
+        except Exception as exc:
+            raise MediClaimError(
+                f"Failed to upload document to Supabase Storage: {exc}",
+                status_code=502,
+                error_code="supabase_storage_error",
+            ) from exc
+
+        return StoredDocumentResult(
+            safe_file_name=safe_name,
+            storage_bucket=self._bucket,
+            storage_path=storage_path,
+            mime_type=mime_type,
+            size_bytes=len(content),
+            storage_mode="supabase_storage",
+            file_hash=file_hash,
+        )
+
+    def read_document(self, storage_path: str) -> bytes:
+        """Download raw document bytes from Supabase Storage."""
+        normalized_path = self._normalize_storage_path(storage_path)
+        try:
+            client = self._get_client()
+            payload = client.storage.from_(self._bucket).download(normalized_path)
+        except MediClaimError:
+            raise
+        except Exception as exc:
+            raise MediClaimError(
+                f"Failed to download document '{normalized_path}' from Supabase Storage: {exc}",
+                status_code=502,
+                error_code="supabase_storage_error",
+            ) from exc
+
+        if not isinstance(payload, (bytes, bytearray)):
+            raise MediClaimError(
+                "Supabase Storage returned unexpected non-bytes payload.",
+                status_code=502,
+                error_code="supabase_storage_error",
+            )
+        return bytes(payload)
