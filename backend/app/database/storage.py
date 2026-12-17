@@ -61,6 +61,14 @@ class DocumentStorageBackend(Protocol):
     ) -> StoredDocumentResult:
         ...
 
+    def read_document(
+        self,
+        *,
+        storage_bucket: str,
+        storage_path: str,
+    ) -> bytes:
+        ...
+
 
 def sanitize_filename(original_filename: str | None) -> tuple[str, str]:
     """Return a safe filename and lowercase extension, rejecting invalid names."""
@@ -165,3 +173,49 @@ class LocalTemporaryStorage:
             size_bytes=len(content),
             storage_mode="local_temporary",
         )
+
+    def read_document(
+        self,
+        *,
+        storage_bucket: str,
+        storage_path: str,
+    ) -> bytes:
+        if storage_bucket != "local-temporary":
+            raise DocumentValidationError(
+                f"Unsupported storage bucket '{storage_bucket}'."
+            )
+
+        if not storage_path or not storage_path.strip() or "\x00" in storage_path:
+            raise DocumentValidationError("Storage path is invalid.")
+
+        relative_path = Path(storage_path)
+        if (
+            relative_path.is_absolute()
+            or relative_path.drive
+            or relative_path.root
+            or relative_path.anchor
+            or ".." in relative_path.parts
+        ):
+            raise DocumentValidationError(
+                "Storage path must be a relative path without traversal."
+            )
+
+        try:
+            resolved_path = (self._base_dir / relative_path).resolve()
+        except (OSError, ValueError) as exc:
+            raise DocumentValidationError("Resolved document path is invalid.") from exc
+
+        if self._base_dir not in resolved_path.parents:
+            raise DocumentValidationError(
+                "Resolved document path escapes base directory."
+            )
+
+        if not resolved_path.exists():
+            raise DocumentValidationError("Requested document file was not found.")
+
+        if not resolved_path.is_file():
+            raise DocumentValidationError(
+                "Requested document path is not a regular file."
+            )
+
+        return resolved_path.read_bytes()
