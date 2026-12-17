@@ -59,8 +59,40 @@ describe('AppShell & HealthStatusBadge', () => {
     await waitFor(() => {
       expect(screen.getByText(/API: OK/i)).toBeInTheDocument()
     })
-    expect(screen.getByText(/Mock Agents/i)).toBeInTheDocument()
+    expect(screen.getByText(/Mock Agents \(Read-only\)/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Mock Agents/i })).toBeNull()
+    expect(screen.getByText(/USE_MOCK_AGENTS/i)).toBeInTheDocument()
+    expect(screen.getByText(/backend\/\.env/i)).toBeInTheDocument()
+    expect(screen.getByText(/requires backend restart/i)).toBeInTheDocument()
     expect(screen.getByText(/Local Dev Store/i)).toBeInTheDocument()
+  })
+
+  it('shows Real Agents (Read-only) badge when backend mock_agents is false', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          status: 'ok',
+          app_name: 'MediClaim AI',
+          environment: 'development',
+          mock_agents: false,
+          supabase_enabled: false,
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    )
+
+    renderApp()
+
+    await waitFor(() => {
+      expect(screen.getByText(/API: OK/i)).toBeInTheDocument()
+    })
+    expect(screen.getByText(/Real Agents \(Read-only\)/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Real Agents/i })).toBeNull()
+    expect(screen.getByText(/Real 5-agent pipeline active/i)).toBeInTheDocument()
+    expect(screen.getByText(/USE_MOCK_AGENTS/i)).toBeInTheDocument()
   })
 
   it('shows Backend Offline state when /health fails', async () => {

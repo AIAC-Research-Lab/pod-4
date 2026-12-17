@@ -4,6 +4,8 @@ import {
   Calendar,
   CreditCard,
   FilePlus2,
+  LoaderCircle,
+  Play,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
@@ -29,6 +31,7 @@ import {
   useClaimReport,
   useClaimStatus,
   useDeleteClaimDocument,
+  useRunClaimAssessment,
 } from '../hooks/useClaims'
 import {
   formatDate,
@@ -50,6 +53,7 @@ export function ClaimWorkspacePage() {
   const examinerReviewQuery = useExaminerReview(claimId)
   const saveExaminerReviewMutation = useSaveExaminerReview(claimId ?? '')
   const deleteDocumentMutation = useDeleteClaimDocument(claimId ?? '')
+  const runAssessmentMutation = useRunClaimAssessment(claimId ?? '')
 
   const [sessionPreviewUrls, setSessionPreviewUrls] = useState<
     Record<string, string>
@@ -133,6 +137,23 @@ export function ClaimWorkspacePage() {
   const decisionUnavailableReason = statusQuery.isError
     ? 'The current claim status could not be verified, so simulated decision recording is unavailable.'
     : workflowPolicy.decisionUnavailableReason
+  const isAssessmentRunning =
+    currentStatus === 'processing' || runAssessmentMutation.isPending
+  const showAssessmentButton =
+    currentStatus === 'submitted' ||
+    currentStatus === 'processing' ||
+    currentStatus === 'failed' ||
+    runAssessmentMutation.isPending
+  const canRunAssessment =
+    (currentStatus === 'submitted' || currentStatus === 'failed') &&
+    !isAssessmentRunning
+
+  function handleRunAssessment() {
+    if (!canRunAssessment) {
+      return
+    }
+    runAssessmentMutation.mutate()
+  }
 
   return (
     <div className="space-y-6">
@@ -260,6 +281,60 @@ export function ClaimWorkspacePage() {
       >
         {workflowPolicy.statusMessage}
       </p>
+
+      {showAssessmentButton && (
+        <section
+          aria-labelledby="assessment-action-title"
+          className="rounded-xl border border-sky-200 bg-white p-5 shadow-xs"
+        >
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2
+                id="assessment-action-title"
+                className="text-base font-semibold text-slate-900"
+              >
+                Claim Assessment Pipeline
+              </h2>
+              <p className="mt-1 text-xs text-slate-600">
+                {isAssessmentRunning
+                  ? 'Assessment is currently running across the 5-agent LangGraph pipeline. Duplicate requests are blocked until processing completes.'
+                  : currentStatus === 'failed'
+                    ? 'The previous assessment failed. You can re-run the assessment pipeline to generate an updated advisory report.'
+                    : 'Trigger the 5-agent LangGraph assessment pipeline for this submitted claim. Produces an advisory report requiring human review.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleRunAssessment}
+              disabled={!canRunAssessment}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-sky-900 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-sky-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+            >
+              {isAssessmentRunning ? (
+                <>
+                  <LoaderCircle className="h-4 w-4 animate-spin" />
+                  Running Assessment...
+                </>
+              ) : (
+                <>
+                  <Play className="h-4 w-4" />
+                  {currentStatus === 'failed'
+                    ? 'Retry Assessment'
+                    : 'Run Assessment'}
+                </>
+              )}
+            </button>
+          </div>
+
+          {runAssessmentMutation.isError && (
+            <div className="mt-4">
+              <ApiErrorAlert
+                error={runAssessmentMutation.error}
+                title="Unable to Run Assessment"
+              />
+            </div>
+          )}
+        </section>
+      )}
 
       <DocumentUploadPanel
         claimId={claim.claim_id}

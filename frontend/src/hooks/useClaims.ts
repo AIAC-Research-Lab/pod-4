@@ -7,6 +7,7 @@ import {
   getClaimStatus,
   listClaimDocuments,
   listClaims,
+  runClaimAssessment,
   updateClaim,
   uploadClaimDocument,
 } from '../api'
@@ -114,6 +115,25 @@ export function useDeleteClaimDocument(claimId: string) {
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: claimQueryKeys.documents(claimId),
+      })
+    },
+  })
+}
+
+export function useRunClaimAssessment(claimId: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: () => runClaimAssessment(claimId),
+    onSuccess: (result) => {
+      queryClient.setQueryData(claimQueryKeys.detail(claimId), result.claim)
+      queryClient.setQueryData(claimQueryKeys.report(claimId), result.report)
+      void queryClient.invalidateQueries({ queryKey: claimQueryKeys.all })
+      void queryClient.invalidateQueries({
+        queryKey: claimQueryKeys.status(claimId),
+      })
+      void queryClient.invalidateQueries({
+        queryKey: claimQueryKeys.report(claimId),
       })
     },
   })
