@@ -275,3 +275,57 @@ class TestPolicyInterpreter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(out["room_rent_limits"]), 1)
         self.assertEqual(out["room_rent_limits"][0].daily_limit_amount, Decimal("5000"))
         self.assertEqual(out["room_rent_limits"][0].icu_daily_limit_amount, Decimal("10000"))
+
+    async def test_negated_deductible_not_confused_with_sum_insured(self) -> None:
+        from app.schemas.enums import FindingSeverity
+
+        combined_clause = _chunk(
+            "c-neg-ded",
+            1,
+            "Policy Schedule",
+            "Sum Insured\nINR 500,000 (Five lakh)\n"
+            "Room rent limit\nRoom rent is covered up to INR 3,000 per day.\n"
+            "Co-payment\nThe insured bears 10% of otherwise eligible expenses.\n"
+            "Deductible\nNo per-claim deductible applies under this sample policy.",
+        )
+        out = await interpret_retrieved_clauses(
+            {
+                PolicyRuleCategory.COVERAGE: [combined_clause],
+                PolicyRuleCategory.ROOM_RENT_LIMIT: [combined_clause],
+                PolicyRuleCategory.COPAYMENT: [combined_clause],
+                PolicyRuleCategory.DEDUCTIBLE: [combined_clause],
+            },
+            settings=Settings(llm_api_key="", llm_model=""),
+        )
+        self.assertEqual(len(out["deductibles"]), 1)
+        ded = out["deductibles"][0]
+        self.assertEqual(ded.amount, Decimal("0.00"))
+        self.assertEqual(ded.deductible_type, "per_claim")
+        self.assertIsNone(ded.uncertainty_note)
+        self.assertIn("No per claim deductible applies", ded.applicability_notes or "")
+
+        self.assertEqual(out["room_rent_limits"][0].daily_limit_amount, Decimal("3000"))
+        self.assertEqual(out["copayments"][0].percentage, Decimal("10"))
+
+        ded_findings = [f for f in out["findings"] if f.category == "deductible"]
+        self.assertEqual(len(ded_findings), 1)
+        self.assertEqual(ded_findings[0].severity, FindingSeverity.INFO)
+        self.assertNotIn("500000", ded_findings[0].description)
+
+    async def test_deductible_negation_variants(self) -> None:
+        for idx, wording in enumerate(
+            [
+                "Deductible: Nil",
+                "Zero deductible applies to inpatient claims.",
+                "Deductible does not apply under this plan.",
+                "Claim settled without any deductible.",
+            ],
+            start=1,
+        ):
+            clause = _chunk(f"c-neg-{idx}", 1, "Deductible", wording)
+            out = await interpret_retrieved_clauses(
+                {PolicyRuleCategory.DEDUCTIBLE: [clause]},
+                settings=Settings(llm_api_key="", llm_model=""),
+            )
+            self.assertEqual(out["deductibles"][0].amount, Decimal("0.00"), msg=wording)
+            self.assertIsNone(out["deductibles"][0].uncertainty_note, msg=wording)

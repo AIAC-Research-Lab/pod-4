@@ -37,7 +37,7 @@ _CURRENCY_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _STRICT_DECIMAL_RE = re.compile(
-    r"^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$"
+    r"^(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3}|\d+)(?:\.\d+)?$"
 )
 _NUMERIC_DATE_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$")
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
@@ -53,6 +53,32 @@ _HOSPITAL_ADDR_RE = re.compile(
 )
 _HOSPITAL_REG_RE = re.compile(
     r"^(?:hospital\s+reg(?:istration)?(?:\s*no\.?|\s*id)?|facility\s+id|rohini\s+id)\s*[:\-]\s*(.+)$",
+    re.IGNORECASE,
+)
+_STANDALONE_HOSPITAL_RE = re.compile(
+    r"^[A-Za-z0-9&.,'()/\-\s]{3,80}$"
+)
+_HOSPITAL_KEYWORD_RE = re.compile(
+    r"\b(?:hospital|medical\s+cent(?:er|re)|clinic|healthcare|health\s+care|"
+    r"infirmary|nursing\s+home|institute\s+of\s+medical|diagnostic\s+cent(?:er|re))\b",
+    re.IGNORECASE,
+)
+_HOSPITAL_NON_NAME_RE = re.compile(
+    r"\b(?:bill|invoice|receipt|summary|statement|seal|signatory|synthetic|sample|"
+    r"fictional|testing|disclaimer|valid|insurance|medical\s+use|record|page)\b",
+    re.IGNORECASE,
+)
+_HOSPITAL_LABEL_ONLY_RE = re.compile(
+    r"^(?:hospital(?:\s+name)?|clinic(?:\s+name)?|medical\s+cent(?:er|re)|"
+    r"diagnostic\s+cent(?:er|re)|lab(?:oratory)?(?:\s+name)?|facility)\s*[:\-]?$",
+    re.IGNORECASE,
+)
+_ADMISSION_LABEL_ONLY_RE = re.compile(
+    r"^(?:date\s+of\s+admission|admission\s+date|admitted\s+on|doa)\s*[:\-]?$",
+    re.IGNORECASE,
+)
+_DISCHARGE_LABEL_ONLY_RE = re.compile(
+    r"^(?:date\s+of\s+discharge|discharge\s+date|discharged\s+on|dod)\s*[:\-]?$",
     re.IGNORECASE,
 )
 
@@ -119,12 +145,36 @@ _DURATION_RE = re.compile(
 
 _BILL_TOTAL_RE = re.compile(
     r"^(grand\s+total|net\s+payable|total\s+amount|bill\s+total|"
-    r"sub\s*-?\s*total|discount|gst|tax|total)\s*[:\-]?\s*(.+)$",
+    r"sub\s*-?\s*total|amount\s+paid|balance\s+due|discount|gst|tax|total)\s*[:\-]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_BILL_TOTAL_LABEL_ONLY_RE = re.compile(
+    r"^(grand\s+total|net\s+payable|total\s+amount|bill\s+total|"
+    r"sub\s*-?\s*total|amount\s+paid|balance\s+due|discount|gst|tax|total)\s*[:\-]?$",
     re.IGNORECASE,
 )
 _BILL_HEADER_RE = re.compile(
     r"^(?:sr\.?\s*no\.?|s\.?\s*no\.?|item|particulars|description|service)"
     r".*(?:qty|quantity|rate|unit\s*price|amount|total|charges)\b",
+    re.IGNORECASE,
+)
+_BILL_SINGLE_COLUMN_HEADER_RE = re.compile(
+    r"^(?:sr\.?\s*no\.?|s\.?\s*no\.?|item|particulars|description|service|"
+    r"qty|quantity|rate(?:\s*\([^)]+\))?|unit\s*price(?:\s*\([^)]+\))?|"
+    r"amount(?:\s*\([^)]+\))?|total(?:\s*\([^)]+\))?|charges(?:\s*\([^)]+\))?)$",
+    re.IGNORECASE,
+)
+_BILL_AMOUNT_CELL_RE = re.compile(
+    r"^(?:(?:INR|RS\.?|USD|\$|₹)\s*)?"
+    r"(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3}|\d+)(?:\.\d{1,2})?$",
+    re.IGNORECASE,
+)
+_BILL_QTY_CELL_RE = re.compile(
+    r"^(\d+(?:\.\d+)?)(?:\s+[A-Za-z][A-Za-z./\-]{0,20})?$"
+)
+_BILL_SECTION_STOP_RE = re.compile(
+    r"^(?:discharge\s+summary|authorized\s+signatory|hospital\s+seal|"
+    r"notes?\s*[:\-]|terms\s+and\s+conditions|all\s+names|this\s+is\s+not)",
     re.IGNORECASE,
 )
 _BILL_IGNORE_LINE_RE = re.compile(
@@ -732,14 +782,25 @@ def _make_text_field(
     )
 
 
+def _looks_like_standalone_hospital_name(line: str) -> bool:
+    if not _STANDALONE_HOSPITAL_RE.match(line):
+        return False
+    if line.endswith(".") or ":" in line:
+        return False
+    if _HOSPITAL_NON_NAME_RE.search(line):
+        return False
+    return bool(_HOSPITAL_KEYWORD_RE.search(line))
+
+
 def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
     """Extract hospital fields, doctors, and stay dates independently per field."""
     for page in ctx.pages:
         active_doctor_idx: int | None = None
-        for raw_line in page.text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
+        lines = [raw.strip() for raw in page.text.splitlines() if raw.strip()]
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else None
 
             if ctx.hospital_name.status == "missing":
                 match = _HOSPITAL_NAME_RE.match(line)
@@ -751,6 +812,27 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                         raw_line=line,
                         section="Hospital Details",
                     )
+                    idx += 1
+                    continue
+                if _HOSPITAL_LABEL_ONLY_RE.match(line) and next_line:
+                    ctx.hospital_name = _make_text_field(
+                        next_line,
+                        ctx=ctx,
+                        page=page,
+                        raw_line=f"{line}: {next_line}",
+                        section="Hospital Details",
+                    )
+                    idx += 2
+                    continue
+                if _looks_like_standalone_hospital_name(line):
+                    ctx.hospital_name = _make_text_field(
+                        line,
+                        ctx=ctx,
+                        page=page,
+                        raw_line=line,
+                        section="Hospital Details",
+                    )
+                    idx += 1
                     continue
 
             if ctx.hospital_address.status == "missing":
@@ -763,6 +845,7 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                         raw_line=line,
                         section="Hospital Details",
                     )
+                    idx += 1
                     continue
 
             if ctx.hospital_reg_id.status == "missing":
@@ -775,6 +858,7 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                         raw_line=line,
                         section="Hospital Details",
                     )
+                    idx += 1
                     continue
 
             if ctx.admission_date.status == "missing":
@@ -788,7 +872,21 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                         section="Stay Dates",
                         field_label="admission_date",
                     )
+                    idx += 1
                     continue
+                if _ADMISSION_LABEL_ONLY_RE.match(line) and next_line:
+                    parsed_adm = _parse_date_field(
+                        next_line,
+                        ctx=ctx,
+                        page=page,
+                        raw_line=f"{line}: {next_line}",
+                        section="Stay Dates",
+                        field_label="admission_date",
+                    )
+                    if parsed_adm.status == "extracted":
+                        ctx.admission_date = parsed_adm
+                        idx += 2
+                        continue
 
             if ctx.discharge_date.status == "missing":
                 match = _DISCHARGE_DATE_RE.match(line)
@@ -801,7 +899,21 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                         section="Stay Dates",
                         field_label="discharge_date",
                     )
+                    idx += 1
                     continue
+                if _DISCHARGE_LABEL_ONLY_RE.match(line) and next_line:
+                    parsed_dis = _parse_date_field(
+                        next_line,
+                        ctx=ctx,
+                        page=page,
+                        raw_line=f"{line}: {next_line}",
+                        section="Stay Dates",
+                        field_label="discharge_date",
+                    )
+                    if parsed_dis.status == "extracted":
+                        ctx.discharge_date = parsed_dis
+                        idx += 2
+                        continue
 
             doc_match = _DOCTOR_LABELED_RE.match(line) or _DOCTOR_PREFIX_RE.match(line)
             if doc_match:
@@ -853,6 +965,7 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                     )
                     ctx.doctors.append(doctor)
                     active_doctor_idx = len(ctx.doctors) - 1
+                idx += 1
                 continue
 
             if active_doctor_idx is not None:
@@ -870,6 +983,7 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                             )
                         }
                     )
+                    idx += 1
                     continue
 
                 reg_match = _DOCTOR_REG_RE.match(line)
@@ -889,7 +1003,10 @@ def _extract_common_hospital_and_dates(ctx: _DocumentContext) -> None:
                             )
                         }
                     )
+                    idx += 1
                     continue
+
+            idx += 1
 
 
 def _split_bill_columns(line: str) -> list[str]:
@@ -900,15 +1017,159 @@ def _split_bill_columns(line: str) -> list[str]:
     return [part.strip() for part in re.split(r"\s{2,}", line) if part.strip()]
 
 
+def _normalize_bill_total_key(label_raw: str) -> str:
+    normalized = re.sub(r"[\s-]+", "_", label_raw.strip().lower())
+    if normalized == "sub_total":
+        return "subtotal"
+    return normalized
+
+
+def _parse_quantity_field(
+    raw_qty: str,
+    *,
+    ctx: _DocumentContext,
+    page: NormalizedPageInput,
+    raw_line: str,
+) -> ExtractedValue[Decimal]:
+    cleaned = raw_qty.strip()
+    qty_match = _BILL_QTY_CELL_RE.match(cleaned)
+    numeric_part = qty_match.group(1) if qty_match else cleaned
+    parsed = _parse_decimal_field(
+        numeric_part,
+        ctx=ctx,
+        page=page,
+        raw_line=raw_line,
+        section="Hospital Bill Line Items",
+        field_label="line_item.quantity",
+        allow_zero=False,
+    )
+    if parsed.raw_text != cleaned:
+        return parsed.model_copy(update={"raw_text": cleaned})
+    return parsed
+
+
+def _is_amount_cell(line: str) -> bool:
+    return bool(_BILL_AMOUNT_CELL_RE.match(line.strip()))
+
+
+def _is_quantity_cell(line: str) -> bool:
+    return bool(_BILL_QTY_CELL_RE.match(line.strip()))
+
+
+def _build_multiline_bill_item(
+    row_buffer: list[str],
+    *,
+    has_qty_rate_columns: bool,
+    ctx: _DocumentContext,
+    page: NormalizedPageInput,
+) -> BillLineItem | None:
+    if has_qty_rate_columns and len(row_buffer) >= 4:
+        qty_raw = row_buffer[-3]
+        unit_raw = row_buffer[-2]
+        amount_raw = row_buffer[-1]
+        if _is_quantity_cell(qty_raw) and _is_amount_cell(unit_raw) and _is_amount_cell(amount_raw):
+            desc_parts = row_buffer[:-3]
+            if desc_parts and re.match(r"^\d+\.?$", desc_parts[0]):
+                desc_parts = desc_parts[1:]
+            desc_raw = " ".join(part.strip() for part in desc_parts if part.strip()).strip()
+            if desc_raw:
+                raw_line = " | ".join(row_buffer)
+                qty_field = _parse_quantity_field(qty_raw, ctx=ctx, page=page, raw_line=raw_line)
+                unit_field = _parse_decimal_field(
+                    unit_raw,
+                    ctx=ctx,
+                    page=page,
+                    raw_line=raw_line,
+                    section="Hospital Bill Line Items",
+                    field_label="line_item.unit_price",
+                )
+                amount_field = _parse_decimal_field(
+                    amount_raw,
+                    ctx=ctx,
+                    page=page,
+                    raw_line=raw_line,
+                    section="Hospital Bill Line Items",
+                    field_label="line_item.amount",
+                )
+                if amount_field.status == "extracted":
+                    return BillLineItem(
+                        description=_make_text_field(
+                            desc_raw,
+                            ctx=ctx,
+                            page=page,
+                            raw_line=raw_line,
+                            section="Hospital Bill Line Items",
+                        ),
+                        quantity=qty_field,
+                        unit_price=unit_field,
+                        amount=amount_field,
+                        raw_line=raw_line,
+                        evidence=ctx.make_evidence(
+                            page, raw_line, section="Hospital Bill Line Items"
+                        ),
+                        provenance=ctx.make_provenance(page),
+                        uncertainty_note=ctx.quality_note(page),
+                    )
+    elif not has_qty_rate_columns and len(row_buffer) >= 2:
+        amount_raw = row_buffer[-1]
+        if _is_amount_cell(amount_raw):
+            desc_parts = row_buffer[:-1]
+            if desc_parts and re.match(r"^\d+\.?$", desc_parts[0]):
+                desc_parts = desc_parts[1:]
+            desc_raw = " ".join(part.strip() for part in desc_parts if part.strip()).strip()
+            if desc_raw:
+                raw_line = " | ".join(row_buffer)
+                amount_field = _parse_decimal_field(
+                    amount_raw,
+                    ctx=ctx,
+                    page=page,
+                    raw_line=raw_line,
+                    section="Hospital Bill Line Items",
+                    field_label="line_item.amount",
+                )
+                if amount_field.status == "extracted":
+                    return BillLineItem(
+                        description=_make_text_field(
+                            desc_raw,
+                            ctx=ctx,
+                            page=page,
+                            raw_line=raw_line,
+                            section="Hospital Bill Line Items",
+                        ),
+                        quantity=_missing_field("Quantity was not specified for this bill line item."),
+                        unit_price=_missing_field("Unit price was not specified for this bill line item."),
+                        amount=amount_field,
+                        raw_line=raw_line,
+                        evidence=ctx.make_evidence(
+                            page, raw_line, section="Hospital Bill Line Items"
+                        ),
+                        provenance=ctx.make_provenance(page),
+                        uncertainty_note=ctx.quality_note(page),
+                    )
+    return None
+
+
 def _parse_hospital_bill(ctx: _DocumentContext) -> None:
     _extract_common_hospital_and_dates(ctx)
 
     for page in ctx.pages:
+        lines = [raw.strip() for raw in page.text.splitlines() if raw.strip()]
         in_items_section = False
-        for raw_line in page.text.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
+        multiline_table = False
+        has_qty_rate_columns = False
+        row_buffer: list[str] = []
+
+        def flush_unresolved_buffer() -> None:
+            if row_buffer:
+                ctx.unresolved_items.append(
+                    f"Page {page.page_number}: unparseable hospital bill row preserved verbatim: {' | '.join(row_buffer)}"
+                )
+                row_buffer.clear()
+
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else None
 
             if (
                 _HOSPITAL_NAME_RE.match(line)
@@ -921,16 +1182,65 @@ def _parse_hospital_bill(ctx: _DocumentContext) -> None:
                 or _DOCTOR_SPECIALTY_RE.match(line)
                 or _DOCTOR_REG_RE.match(line)
             ):
+                idx += 1
                 continue
 
             if _BILL_HEADER_RE.match(line):
+                flush_unresolved_buffer()
                 in_items_section = True
+                multiline_table = False
+                has_qty_rate_columns = bool(
+                    re.search(r"\b(?:qty|quantity)\b", line, re.IGNORECASE)
+                    and re.search(r"\b(?:rate|unit\s*price)\b", line, re.IGNORECASE)
+                )
+                idx += 1
+                continue
+
+            # Detect multi-line table header sequence (e.g., Description / Quantity / Rate / Amount on separate lines)
+            if _BILL_SINGLE_COLUMN_HEADER_RE.match(line):
+                header_lines = [line]
+                look = idx + 1
+                while look < len(lines) and len(header_lines) < 5 and _BILL_SINGLE_COLUMN_HEADER_RE.match(lines[look]):
+                    header_lines.append(lines[look])
+                    look += 1
+                joined_headers = " ".join(header_lines)
+                if len(header_lines) >= 2 and re.search(
+                    r"\b(?:amount|total|charges)\b", joined_headers, re.IGNORECASE
+                ):
+                    flush_unresolved_buffer()
+                    in_items_section = True
+                    multiline_table = True
+                    has_qty_rate_columns = bool(
+                        re.search(r"\b(?:qty|quantity)\b", joined_headers, re.IGNORECASE)
+                        and re.search(r"\b(?:rate|unit\s*price)\b", joined_headers, re.IGNORECASE)
+                    )
+                    idx = look
+                    continue
+
+            total_label_only = _BILL_TOTAL_LABEL_ONLY_RE.match(line)
+            if total_label_only and next_line and _is_amount_cell(next_line):
+                flush_unresolved_buffer()
+                normalized_key = _normalize_bill_total_key(total_label_only.group(1))
+                parsed_total = _parse_decimal_field(
+                    next_line,
+                    ctx=ctx,
+                    page=page,
+                    raw_line=f"{line}: {next_line}",
+                    section="Bill Totals",
+                    field_label=normalized_key,
+                )
+                if normalized_key not in ctx.bill_totals:
+                    ctx.bill_totals[normalized_key] = parsed_total
+                in_items_section = False
+                multiline_table = False
+                idx += 2
                 continue
 
             total_match = _BILL_TOTAL_RE.match(line)
-            if total_match:
+            if total_match and _is_amount_cell(total_match.group(2)):
+                flush_unresolved_buffer()
                 label_raw, amount_raw = total_match.group(1), total_match.group(2)
-                normalized_key = re.sub(r"[\s-]+", "_", label_raw.strip().lower())
+                normalized_key = _normalize_bill_total_key(label_raw)
                 parsed_total = _parse_decimal_field(
                     amount_raw,
                     ctx=ctx,
@@ -942,16 +1252,49 @@ def _parse_hospital_bill(ctx: _DocumentContext) -> None:
                 if normalized_key not in ctx.bill_totals:
                     ctx.bill_totals[normalized_key] = parsed_total
                 in_items_section = False
+                multiline_table = False
+                idx += 1
+                continue
+
+            if in_items_section and _BILL_SECTION_STOP_RE.match(line):
+                flush_unresolved_buffer()
+                in_items_section = False
+                multiline_table = False
+                idx += 1
                 continue
 
             if _BILL_IGNORE_LINE_RE.match(line):
+                idx += 1
+                continue
+
+            columns = _split_bill_columns(line)
+            if len(columns) >= 2 and (in_items_section or bool(_BILL_ROW_MARKER_RE.search(line))):
+                item = _parse_bill_columns(columns, ctx=ctx, page=page, raw_line=line)
+                if item is not None:
+                    flush_unresolved_buffer()
+                    ctx.bill_line_items.append(item)
+                    idx += 1
+                    continue
+
+            if in_items_section and multiline_table:
+                row_buffer.append(line)
+                item = _build_multiline_bill_item(
+                    row_buffer,
+                    has_qty_rate_columns=has_qty_rate_columns,
+                    ctx=ctx,
+                    page=page,
+                )
+                if item is not None:
+                    ctx.bill_line_items.append(item)
+                    row_buffer.clear()
+                idx += 1
                 continue
 
             looks_like_bill_row = in_items_section or bool(_BILL_ROW_MARKER_RE.search(line))
             if not looks_like_bill_row:
+                idx += 1
                 continue
 
-            columns = _split_bill_columns(line)
             item = _parse_bill_columns(columns, ctx=ctx, page=page, raw_line=line)
             if item is not None:
                 ctx.bill_line_items.append(item)
@@ -959,6 +1302,9 @@ def _parse_hospital_bill(ctx: _DocumentContext) -> None:
                 ctx.unresolved_items.append(
                     f"Page {page.page_number}: unparseable hospital bill row preserved verbatim: {line}"
                 )
+            idx += 1
+
+        flush_unresolved_buffer()
 
 
 def _parse_bill_columns(
@@ -1021,14 +1367,11 @@ def _parse_bill_columns(
         desc_raw, qty_raw, unit_raw, amount_raw = columns
         if not desc_raw:
             return None
-        qty_field = _parse_decimal_field(
+        qty_field = _parse_quantity_field(
             qty_raw,
             ctx=ctx,
             page=page,
             raw_line=raw_line,
-            section="Hospital Bill Line Items",
-            field_label="line_item.quantity",
-            allow_zero=False,
         )
         unit_field = _parse_decimal_field(
             unit_raw,

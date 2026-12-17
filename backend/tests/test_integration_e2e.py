@@ -253,3 +253,99 @@ class TestIntegrationFixes(unittest.TestCase):
         report_resp = client.get(f"/api/v1/claims/{claim_id}/report")
         self.assertEqual(report_resp.status_code, 200)
         self.assertEqual(report_resp.json()["report_id"], report["report_id"])
+
+    def test_cell_per_line_hospital_bill_and_negated_deductible_policy_e2e(self) -> None:
+        """Regression test for cell-per-line PDF tables, multi-line descriptions, and negated deductibles."""
+        settings = Settings(local_upload_dir=self.upload_dir, use_mock_agents=False)
+        app = create_app(settings=settings)
+        client = TestClient(app)
+
+        create_resp = client.post(
+            "/api/v1/claims",
+            json={
+                "claim_number": "SYN-REG-TABLE-001",
+                "policy_number": "SYN-POL-REG-001",
+                "patient_reference": "SYN-PAT-REG-001",
+                "hospital_name": "APOLLO TEST HOSPITAL",
+                "admission_date": "2026-12-10",
+                "discharge_date": "2026-12-13",
+                "claimed_amount": "45000.00",
+                "currency": "INR",
+            },
+        )
+        self.assertEqual(create_resp.status_code, 201, create_resp.text)
+        claim_id = create_resp.json()["claim_id"]
+
+        bill_pdf = _make_pdf(
+            "SYNTHETIC TEST DOCUMENT — NOT VALID FOR INSURANCE OR MEDICAL USE\n"
+            "APOLLO TEST HOSPITAL\n"
+            "FINAL HOSPITAL BILL\n"
+            "Admission Date\n10-Dec-2026\n"
+            "Discharge Date\n13-Dec-2026\n"
+            "Description\nQuantity\nRate (INR)\nAmount (INR)\n"
+            "Room charges -\nstandard private room\n3 nights\n2,500.00\n7,500.00\n"
+            "Consultant / physician visits\n3 visits\n1,500.00\n4,500.00\n"
+            "Nursing and hospital services\n3 days\n2,000.00\n6,000.00\n"
+            "Diagnostic laboratory tests\n1 package\n5,500.00\n5,500.00\n"
+            "Radiology / imaging\n1 study\n4,000.00\n4,000.00\n"
+            "Medicines and consumables\n1 package\n8,500.00\n8,500.00\n"
+            "Procedure and treatment charges\n1 package\n9,000.00\n9,000.00\n"
+            "Subtotal\n45,000.00\n"
+            "Discount\n0.00\n"
+            "Amount Paid\n45,000.00\n"
+            "BALANCE DUE\n0.00\n"
+        )
+        policy_pdf = _make_pdf(
+            "SAMPLE HEALTH INSURANCE POLICY\n"
+            "Sum Insured\nINR 500,000 (Five lakh)\n"
+            "Room rent limit\nRoom rent is covered up to INR 3,000 per day.\n"
+            "Co-payment\nThe insured bears 10% of otherwise eligible expenses.\n"
+            "Deductible\nNo per-claim deductible applies under this sample policy.\n"
+        )
+
+        up_bill = client.post(
+            f"/api/v1/claims/{claim_id}/documents",
+            data={"document_type": "hospital_bill"},
+            files={"file": ("synthetic_bill.pdf", bill_pdf, "application/pdf")},
+        )
+        self.assertEqual(up_bill.status_code, 201, up_bill.text)
+        bill_doc_id = up_bill.json()["document"]["document_id"]
+
+        up_pol = client.post(
+            f"/api/v1/claims/{claim_id}/documents",
+            data={"document_type": "policy_document"},
+            files={"file": ("synthetic_policy.pdf", policy_pdf, "application/pdf")},
+        )
+        self.assertEqual(up_pol.status_code, 201, up_pol.text)
+
+        assess_resp = client.post(f"/api/v1/claims/{claim_id}/assess")
+        self.assertEqual(assess_resp.status_code, 200, assess_resp.text)
+        body = assess_resp.json()
+
+        self.assertEqual(body["claim"]["status"], ClaimStatus.PENDING_HUMAN_REVIEW.value)
+        report = body["report"]
+        self.assertTrue(report["requires_human_review"])
+        self.assertEqual(report["financial_calculation_status"], "calculated")
+        # 45,000.00 gross, 0 deductible, room rent 2,500 <= 3,000/day, 10% copay = 4,500 -> 40,500.00
+        self.assertEqual(report["provisional_eligible_amount"], "40500.00")
+
+        state = app.state.repository.get_assessment_state(create_resp.json()["claim_id"] if False else __import__("uuid").UUID(claim_id))
+        self.assertIsNotNone(state)
+        bill_extracted = state["extracted_documents"][bill_doc_id]
+        self.assertEqual(bill_extracted["hospital"]["name"]["value"], "APOLLO TEST HOSPITAL")
+        self.assertEqual(len(bill_extracted["bill_line_items"]), 7)
+        self.assertEqual(
+            bill_extracted["bill_line_items"][0]["description"]["value"],
+            "Room charges - standard private room",
+        )
+        self.assertEqual(bill_extracted["bill_line_items"][0]["quantity"]["value"], "3")
+        self.assertEqual(bill_extracted["bill_line_items"][0]["unit_price"]["value"], "2500.00")
+        self.assertEqual(bill_extracted["bill_line_items"][0]["amount"]["value"], "7500.00")
+        self.assertEqual(bill_extracted["bill_totals"]["subtotal"]["value"], "45000.00")
+        line_sum = sum(Decimal(item["amount"]["value"]) for item in bill_extracted["bill_line_items"])
+        self.assertEqual(line_sum, Decimal(bill_extracted["bill_totals"]["subtotal"]["value"]))
+
+        pol_state = state["policy_interpretation"]
+        self.assertEqual(pol_state["deductibles"][0]["amount"], "0.00")
+        self.assertEqual(pol_state["room_rent_limits"][0]["daily_limit_amount"], "3000")
+        self.assertEqual(pol_state["copayments"][0]["percentage"], "10")

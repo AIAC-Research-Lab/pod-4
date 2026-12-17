@@ -274,19 +274,60 @@ def _interpret_exclusion_chunk(
     return rule, []
 
 
+_DEDUCTIBLE_NEGATION_RE = re.compile(
+    r"\b(?:(?:no|zero)\s+(?:per[- ]?claim\s+|annual\s+|aggregate\s+|compulsory\s+)?(?:deductible|excess)|"
+    r"without\s+(?:any\s+)?(?:deductible|excess)|"
+    r"(?:deductible|excess)\s*(?:[:\-]|is|are)?\s*(?:nil|none|zero|not\s+applicable|n/?a)\b|"
+    r"(?:deductible|excess)\s+(?:does\s+not|doesn't|will\s+not|shall\s+not)\s+apply)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_scoped_segments(text: str, keywords: tuple[str, ...]) -> str:
+    """Return sentences/line-pairs in `text` that match `keywords`, avoiding unrelated clauses."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    matched_parts: list[str] = []
+    seen: set[str] = set()
+
+    for idx, line in enumerate(lines):
+        lower_line = line.lower()
+        if any(kw in lower_line for kw in keywords):
+            # If the line is a short heading/label without punctuation/numbers, include the following line too
+            if len(line) <= 60 and not re.search(r"[.!?]$", line) and idx + 1 < len(lines):
+                pair = f"{line} {lines[idx + 1]}"
+                if pair not in seen:
+                    seen.add(pair)
+                    matched_parts.append(pair)
+            elif line not in seen:
+                seen.add(line)
+                matched_parts.append(line)
+
+    if matched_parts:
+        return " ".join(matched_parts)
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    matched_sentences = [
+        s for s in sentences if any(kw in s.lower() for kw in keywords)
+    ]
+    return " ".join(matched_sentences) if matched_sentences else text
+
+
 def _interpret_room_rent_chunk(
     chunk: PolicySectionChunk, index: int, default_currency: str
 ) -> tuple[RoomRentRule, list[str]]:
     text = chunk.text
-    lower = text.lower()
+    scoped = _extract_scoped_segments(
+        text, ("room rent", "room charge", "room", "icu", "intensive care", "ward", "bed", "proportionate")
+    )
+    lower = scoped.lower()
 
     # Split ICU portion from standard room portion when both are mentioned.
     icu_segment = ""
-    room_segment = text
-    icu_split = re.search(r"(?:^|[.;,\n])\s*(icu[^.;\n]*|intensive\s+care[^.;\n]*)", text, re.IGNORECASE)
+    room_segment = scoped
+    icu_split = re.search(r"(?:^|[.;,\n])\s*(icu[^.;\n]*|intensive\s+care[^.;\n]*)", scoped, re.IGNORECASE)
     if icu_split:
         icu_segment = icu_split.group(1)
-        room_segment = text.replace(icu_segment, " ").strip()
+        room_segment = scoped.replace(icu_segment, " ").strip()
 
     daily_amount, currency = _extract_first_amount(room_segment, default_currency)
     daily_pct = _extract_first_percent(room_segment)
@@ -357,11 +398,12 @@ def _interpret_copayment_chunk(
     chunk: PolicySectionChunk, index: int
 ) -> tuple[CopaymentRule, list[str]]:
     text = chunk.text
-    lower = text.lower()
-    percentage = _extract_first_percent(text)
+    scoped = _extract_scoped_segments(text, ("co-pay", "copay", "co-payment", "copayment", "co pay"))
+    lower = scoped.lower()
+    percentage = _extract_first_percent(scoped)
 
     age_threshold: int | None = None
-    age_match = _AGE_RE.search(text)
+    age_match = _AGE_RE.search(scoped)
     if age_match:
         age_val = int(age_match.group(1))
         if 18 <= age_val <= 120:
@@ -409,10 +451,10 @@ def _interpret_deductible_chunk(
     chunk: PolicySectionChunk, index: int, default_currency: str
 ) -> tuple[DeductibleRule, list[str]]:
     text = chunk.text
-    lower = text.lower()
-    amount, currency = _extract_first_amount(text, default_currency)
+    scoped = _extract_scoped_segments(text, ("deductible", "excess"))
+    lower = scoped.lower()
 
-    if "per claim" in lower or "each claim" in lower or "every claim" in lower:
+    if re.search(r"\b(?:per[- ]claim|each\s+claim|every\s+claim)\b", lower):
         deductible_type = "per_claim"
     elif "aggregate" in lower or "policy year" in lower or "annual" in lower:
         deductible_type = "annual_aggregate"
@@ -421,31 +463,43 @@ def _interpret_deductible_chunk(
 
     ambiguous: list[str] = []
     uncertainty = None
-    if amount is None:
-        uncertainty = (
-            "Deductible or excess clause identified, but no explicit monetary "
-            "deductible amount was extracted."
+
+    if _DEDUCTIBLE_NEGATION_RE.search(scoped):
+        amount: Decimal | None = Decimal("0.00")
+        currency = default_currency
+        applicability_notes = (
+            f"No {deductible_type.replace('_', ' ')} deductible applies (0.00)."
+            if deductible_type != "unspecified"
+            else "No deductible applies (0.00)."
         )
-        ambiguous.append(
-            f"Deductible amount unclear in '{chunk.document_name}' "
-            f"(page {chunk.page_number or 'unknown'})."
-        )
+    else:
+        amount, currency = _extract_first_amount(scoped, default_currency)
+        if amount is None:
+            uncertainty = (
+                "Deductible or excess clause identified, but no explicit monetary "
+                "deductible amount was extracted."
+            )
+            ambiguous.append(
+                f"Deductible amount unclear in '{chunk.document_name}' "
+                f"(page {chunk.page_number or 'unknown'})."
+            )
+            applicability_notes = "Requires human verification of deductible amount."
+        else:
+            applicability_notes = (
+                f"Deductible of {currency} {amount} ({deductible_type.replace('_', ' ')})."
+            )
 
     rule = DeductibleRule(
         rule_id=f"ded-{index}",
         title=chunk.section_title or "Deductible / Excess Clause",
-        clause_text=text,
+        clause_text=scoped if len(scoped) < len(text) else text,
         evidence=_build_evidence_list(chunk),
         confidence=_chunk_confidence(chunk, 0.9 if amount is not None else 0.58),
         uncertainty_note=uncertainty,
         amount=amount,
         currency=currency,
         deductible_type=deductible_type,  # type: ignore[arg-type]
-        applicability_notes=(
-            f"Deductible of {currency} {amount} ({deductible_type.replace('_', ' ')})."
-            if amount is not None
-            else "Requires human verification of deductible amount."
-        ),
+        applicability_notes=applicability_notes,
     )
     return rule, ambiguous
 
@@ -831,7 +885,12 @@ async def interpret_retrieved_clauses(
         rule, amb = _interpret_deductible_chunk(chunk, idx, default_currency)
         deductibles.append(rule)
         missing_or_ambiguous.extend(amb)
-        findings.append(_build_finding_from_rule(rule, FindingSeverity.MEDIUM))
+        sev = (
+            FindingSeverity.INFO
+            if rule.amount is not None and rule.amount == Decimal("0.00")
+            else FindingSeverity.MEDIUM
+        )
+        findings.append(_build_finding_from_rule(rule, sev))
 
     for idx, chunk in enumerate(deduped_chunks(PolicyRuleCategory.SUB_LIMIT), start=1):
         if _is_pure_room_rent_chunk(chunk):
