@@ -149,6 +149,7 @@ describe('Phase 3 assessment report and review components', () => {
     expect(screen.getByText('Supplied excerpt only.')).toBeInTheDocument()
     expect(screen.getByText('Supplied section')).toBeInTheDocument()
     expect(screen.getByText('Preview unavailable')).toBeInTheDocument()
+    expect(screen.getByText('(excerpt below)')).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: /Open session preview/i })).toBeNull()
 
     rerender(

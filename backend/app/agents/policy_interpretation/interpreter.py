@@ -95,16 +95,19 @@ def _extract_first_percent(text: str) -> Decimal | None:
     return None
 
 
-def _build_evidence_list(chunk: PolicySectionChunk) -> list[EvidenceReference]:
+def _build_evidence_list(
+    chunk: PolicySectionChunk, *, scoped_quote: str | None = None
+) -> list[EvidenceReference]:
+    quote_text = scoped_quote.strip() if scoped_quote and scoped_quote.strip() else chunk.text
     if chunk.evidence is not None:
-        return [chunk.evidence]
+        return [chunk.evidence.model_copy(update={"quote": quote_text})]
     return [
         EvidenceReference(
             document_id=chunk.document_id,
             document_name=chunk.document_name,
             page_number=chunk.page_number,
             section=chunk.section_title,
-            quote=chunk.text,
+            quote=quote_text,
         )
     ]
 
@@ -280,7 +283,7 @@ def _interpret_exclusion_chunk(
         rule_id=f"excl-{index}",
         title=chunk.section_title or "Policy Exclusion Clause",
         clause_text=scoped if len(scoped) < len(text) else text,
-        evidence=_build_evidence_list(chunk),
+        evidence=_build_evidence_list(chunk, scoped_quote=scoped),
         confidence=_chunk_confidence(chunk, 0.85),
         excluded_items_or_conditions=excluded_items,
         is_permanent_exclusion=is_permanent,
@@ -396,8 +399,8 @@ def _interpret_room_rent_chunk(
     rule = RoomRentRule(
         rule_id=f"room-{index}",
         title=chunk.section_title or "Room Rent & ICU Limit",
-        clause_text=text,
-        evidence=_build_evidence_list(chunk),
+        clause_text=scoped if len(scoped) < len(text) else text,
+        evidence=_build_evidence_list(chunk, scoped_quote=scoped),
         confidence=_chunk_confidence(chunk, 0.9 if uncertainty is None else 0.58),
         uncertainty_note=uncertainty,
         room_category=room_category,
@@ -449,8 +452,8 @@ def _interpret_copayment_chunk(
     rule = CopaymentRule(
         rule_id=f"copay-{index}",
         title=chunk.section_title or "Co-payment Clause",
-        clause_text=text,
-        evidence=_build_evidence_list(chunk),
+        clause_text=scoped if len(scoped) < len(text) else text,
+        evidence=_build_evidence_list(chunk, scoped_quote=scoped),
         confidence=_chunk_confidence(chunk, 0.9 if percentage is not None else 0.58),
         uncertainty_note=uncertainty,
         percentage=percentage,
@@ -511,7 +514,7 @@ def _interpret_deductible_chunk(
         rule_id=f"ded-{index}",
         title=chunk.section_title or "Deductible / Excess Clause",
         clause_text=scoped if len(scoped) < len(text) else text,
-        evidence=_build_evidence_list(chunk),
+        evidence=_build_evidence_list(chunk, scoped_quote=scoped),
         confidence=_chunk_confidence(chunk, 0.9 if amount is not None else 0.58),
         uncertainty_note=uncertainty,
         amount=amount,
@@ -891,13 +894,15 @@ async def interpret_retrieved_clauses(
         rule, amb = _interpret_room_rent_chunk(chunk, idx, default_currency)
         room_rent_limits.append(rule)
         missing_or_ambiguous.extend(amb)
-        findings.append(_build_finding_from_rule(rule, FindingSeverity.MEDIUM))
+        sev = FindingSeverity.MEDIUM if rule.uncertainty_note else FindingSeverity.INFO
+        findings.append(_build_finding_from_rule(rule, sev))
 
     for idx, chunk in enumerate(deduped_chunks(PolicyRuleCategory.COPAYMENT), start=1):
         rule, amb = _interpret_copayment_chunk(chunk, idx)
         copayments.append(rule)
         missing_or_ambiguous.extend(amb)
-        findings.append(_build_finding_from_rule(rule, FindingSeverity.MEDIUM))
+        sev = FindingSeverity.MEDIUM if rule.uncertainty_note else FindingSeverity.INFO
+        findings.append(_build_finding_from_rule(rule, sev))
 
     for idx, chunk in enumerate(deduped_chunks(PolicyRuleCategory.DEDUCTIBLE), start=1):
         rule, amb = _interpret_deductible_chunk(chunk, idx, default_currency)

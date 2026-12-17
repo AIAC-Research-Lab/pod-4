@@ -443,11 +443,29 @@ class TestIntegrationFixes(unittest.TestCase):
         self.assertTrue(any("no diagnostic report was uploaded" in w.lower() for w in mv_status["warnings"]))
         self.assertTrue(any("no prescription document was uploaded" in w.lower() for w in mv_status["warnings"]))
 
-        # 2. Exclusion finding is scoped & informational (not a MEDIUM claim-level exclusion)
-        excl_findings = [f for f in report["findings"] if f["category"] == "exclusion"]
-        self.assertEqual(len(excl_findings), 1)
-        self.assertEqual(excl_findings[0]["severity"], "info")
-        self.assertNotIn("SAMPLE HEALTH INSURANCE POLICY", excl_findings[0]["description"])
+        # 2. Policy findings are scoped to their own clauses, preserve provenance, and are informational
+        for cat, expected_substr, forbidden_substr in (
+            ("room_rent_limit", "3,000", "No per-claim deductible"),
+            ("copayment", "10%", "No per-claim deductible"),
+            ("deductible", "No per-claim deductible", "3,000"),
+            ("exclusion", "Cosmetic or elective", "SAMPLE HEALTH INSURANCE POLICY"),
+        ):
+            cat_findings = [f for f in report["findings"] if f["category"] == cat]
+            self.assertEqual(len(cat_findings), 1, msg=cat)
+            self.assertEqual(cat_findings[0]["severity"], "info", msg=cat)
+            self.assertEqual(cat_findings[0]["source_document"], "synthetic_insurance_policy.pdf", msg=cat)
+            self.assertEqual(cat_findings[0]["page_reference"], 1, msg=cat)
+            self.assertIn(expected_substr, cat_findings[0]["description"], msg=cat)
+            self.assertNotIn(forbidden_substr, cat_findings[0]["description"], msg=cat)
+            self.assertTrue(cat_findings[0]["supporting_evidence"], msg=cat)
+            ev_quote = cat_findings[0]["supporting_evidence"][0]["quote"]
+            self.assertIn(expected_substr, ev_quote, msg=cat)
+            self.assertNotIn(forbidden_substr, ev_quote, msg=cat)
+
+        # Actual claim-level co-payment deduction (4500.00 INR) remains visible
+        copay_deductions = [f for f in report["findings"] if f["category"] == "co_payment"]
+        self.assertEqual(len(copay_deductions), 1)
+        self.assertIn("4500.00", copay_deductions[0]["description"])
 
         # 3. Room rent comparison is explicitly recorded and zero deduction applied
         cmp = report["expense_breakdown"]["room_rent_comparison"]

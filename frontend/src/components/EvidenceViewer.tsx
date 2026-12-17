@@ -126,9 +126,21 @@ export function EvidenceViewer({
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   ) : (
-                    <span className="inline-flex shrink-0 items-center gap-1 text-xs text-slate-500">
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 text-xs text-slate-500"
+                      title={
+                        item.quote
+                          ? 'File preview is only available for documents uploaded in this browser session; the supplied text excerpt is shown below.'
+                          : 'File preview is only available for documents uploaded in this browser session.'
+                      }
+                    >
                       <Info className="h-3.5 w-3.5" />
-                      Preview unavailable
+                      <span>Preview unavailable</span>
+                      {item.quote && (
+                        <span className="text-[11px] text-slate-400">
+                          (excerpt below)
+                        </span>
+                      )}
                     </span>
                   )}
                 </div>
