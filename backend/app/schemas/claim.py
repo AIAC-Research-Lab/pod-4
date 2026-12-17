@@ -92,6 +92,8 @@ class Document(BaseModel):
     storage_bucket: str = Field(default="claim-documents", min_length=1, max_length=100)
     storage_path: str = Field(..., min_length=1, max_length=500)
     mime_type: str = Field(default="application/pdf", min_length=1, max_length=120)
+    file_hash: str | None = Field(default=None, min_length=1, max_length=128)
+    size_bytes: int | None = Field(default=None, ge=0)
     page_count: int | None = Field(default=None, ge=1)
     ocr_applied: bool = False
     extracted_payload: dict[str, Any] = Field(default_factory=dict)

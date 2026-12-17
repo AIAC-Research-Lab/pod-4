@@ -24,7 +24,7 @@ MediClaim AI is an AI-assisted medical insurance claim assessment platform desig
 
 ```text
 pod-4/
-├── frontend/                   # React + Vite frontend (placeholder)
+├── frontend/                   # React + Vite + TypeScript examiner dashboard
 ├── backend/
 │   ├── app/
 │   │   ├── api/                # FastAPI routers and endpoint handlers
@@ -37,19 +37,66 @@ pod-4/
 │   │   │   ├── policy_interpretation/
 │   │   │   ├── anomaly_detection/
 │   │   │   └── expense_assessment/
-│   │   ├── database/           # Supabase PostgreSQL & Storage integration
+│   │   ├── database/           # In-memory/local & Supabase PostgreSQL/Storage adapters
 │   │   └── utils/              # Shared helper utilities
 │   ├── tests/                  # Automated backend tests
 │   ├── requirements.txt
 │   └── .env.example
 ├── database/
-│   └── schema.sql              # Initial Supabase PostgreSQL schema
+│   └── schema.sql              # Supabase PostgreSQL schema & prototype RLS policies
 └── docs/
     ├── architecture.md         # System & LangGraph architecture
     ├── api_contracts.md        # API & agent I/O contracts
     ├── development_guide.md    # Local setup & coding standards
     └── git_workflow.md         # Branching & PR workflow
 ```
+
+## Quick Start (Local Development)
+
+### 1. Backend (FastAPI + LangGraph)
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+copy .env.example .env
+# Set USE_MOCK_AGENTS=false in .env to run the real 5-agent pipeline (default: true)
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+### 2. Frontend (React + Vite)
+
+```powershell
+cd frontend
+npm install
+copy .env.example .env
+# VITE_USE_MOCK_API=false routes /api and /health to http://127.0.0.1:8000 via Vite proxy
+npm run dev
+```
+
+Open `http://localhost:5173` in your browser.
+
+## Environment Variables
+
+### Backend (`backend/.env`)
+- `USE_MOCK_AGENTS` (default: `true`): Controls whether mock runners (`true`) or the 5 real agent runners (`false`) are loaded at startup.
+- `ENABLE_SUPABASE` (default: `false`): Enables `SupabaseClaimRepository` and `SupabaseDocumentStorage`. Requires both `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (there is no anon-key fallback).
+- `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET` (default: `claim-documents`): Supabase connection settings.
+- `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`: Optional LLM configuration for `policy_interpretation`; deterministic fallback runs without an LLM key.
+- `TESSERACT_CMD` (default: `tesseract`), `MAX_UPLOAD_SIZE_MB` (default: `25`), `LOCAL_UPLOAD_DIR`: Document processing & temporary local storage settings.
+
+### Frontend (`frontend/.env`)
+- `VITE_USE_MOCK_API` (default: `false`): When `true`, uses the frontend's in-memory mock service instead of FastAPI.
+- `VITE_API_BASE_URL` (default: empty): Leave empty to use Vite's `/api` and `/health` proxy to `http://127.0.0.1:8000`.
+
+## Known Limitations & Security Notes
+
+- **Prototype Auth & RLS**: `database/schema.sql` enables Row-Level Security with permissive policies for `service_role` and `authenticated` roles. Multi-tenant / per-examiner isolation is **not** implemented; the backend requires `SUPABASE_SERVICE_ROLE_KEY` for privileged operations and is intended for single-environment prototype use only.
+- **Examiner Review Persistence**: The frontend Human Examiner Review panel records notes and simulated decisions in frontend memory only (clearly labeled `SIMULATED REVIEW ONLY`). No backend persistence endpoint for human review decisions is exposed yet.
+- **Live Claim Editing / Document Deletion**: FastAPI does not expose `PATCH /claims/{id}` or `DELETE /claims/{id}/documents/{doc_id}`. In live API mode (`VITE_USE_MOCK_API=false`), these operations are disabled in the UI with explicit status explanations.
+- **OCR External Dependency**: Scanned/image-only PDF pages require the `tesseract` binary installed on the host (`TESSERACT_CMD`); text-based PDFs are extracted directly with PyMuPDF.
+- **Not Production-Certified**: For synthetic/anonymized data only. Does not constitute regulatory compliance or autonomous claim adjudication.
 
 ## Team Module Ownership
 

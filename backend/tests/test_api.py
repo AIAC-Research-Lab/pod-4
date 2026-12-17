@@ -225,8 +225,28 @@ class TestFastAPIBackend(unittest.TestCase):
         self.assertEqual(missing_assess.status_code, 404)
 
     def test_uploaded_document_is_processed_during_assessment(self) -> None:
-        created = self._create_sample_claim("SYN-API-DI-001")
-        claim_id = created["claim_id"]
+        real_settings = Settings(
+            local_upload_dir=Path(self._tmp_dir.name) / "real_uploads",
+            use_mock_agents=False,
+        )
+        real_app = create_app(settings=real_settings)
+        real_client = TestClient(real_app)
+
+        created_resp = real_client.post(
+            "/api/v1/claims",
+            json={
+                "claim_number": "SYN-API-DI-001",
+                "policy_number": "SYN-POL-5001",
+                "patient_reference": "SYN-PAT-9001",
+                "hospital_name": "Synthetic Care Hospital",
+                "admission_date": "2026-02-01",
+                "discharge_date": "2026-02-04",
+                "claimed_amount": "15000.00",
+                "currency": "INR",
+            },
+        )
+        self.assertEqual(created_resp.status_code, 201, created_resp.text)
+        claim_id = created_resp.json()["claim_id"]
 
         # Generate a real PDF in memory.
         pdf = pymupdf.open()
@@ -241,7 +261,7 @@ class TestFastAPIBackend(unittest.TestCase):
         pdf.close()
 
         # Upload the PDF.
-        upload_resp = self.client.post(
+        upload_resp = real_client.post(
             f"/api/v1/claims/{claim_id}/documents",
             data={"document_type": "other"},
             files={
@@ -257,7 +277,7 @@ class TestFastAPIBackend(unittest.TestCase):
         document_id = upload_resp.json()["document"]["document_id"]
 
         # Run the actual assessment endpoint.
-        assess_resp = self.client.post(
+        assess_resp = real_client.post(
             f"/api/v1/claims/{claim_id}/assess"
         )
         self.assertEqual(assess_resp.status_code, 200, assess_resp.text)
@@ -277,7 +297,7 @@ class TestFastAPIBackend(unittest.TestCase):
         )
 
         # Verify extracted document data was saved.
-        final_state = self.app.state.repository.get_assessment_state(
+        final_state = real_app.state.repository.get_assessment_state(
             UUID(claim_id)
         )
         self.assertIsNotNone(final_state)

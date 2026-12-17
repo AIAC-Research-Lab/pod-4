@@ -9,12 +9,6 @@ from app.api.dependencies import (
     get_claim_repository,
     get_storage_backend,
 )
-from app.agents.document_intelligence.runner import (
-    create_document_intelligence_runner,
-)
-from app.agents.medical_verification.runner import (
-    create_medical_verification_runner,
-)
 from app.api.schemas import (
     AssessmentRunResponse,
     ClaimCreateRequest,
@@ -126,6 +120,10 @@ async def upload_claim_document(
         content=content,
     )
 
+    extracted_payload: dict[str, object] = {"size_bytes": stored.size_bytes}
+    if stored.file_hash:
+        extracted_payload["file_hash"] = stored.file_hash
+
     document = Document(
         claim_id=claim_id,
         document_type=document_type,
@@ -133,6 +131,9 @@ async def upload_claim_document(
         storage_bucket=stored.storage_bucket,
         storage_path=stored.storage_path,
         mime_type=stored.mime_type,
+        file_hash=stored.file_hash or None,
+        size_bytes=stored.size_bytes,
+        extracted_payload=extracted_payload,
     )
     saved_doc = repository.add_document(document)
     return DocumentUploadResponse(
@@ -168,29 +169,16 @@ async def list_claim_documents(
 async def assess_claim(
     claim_id: UUID,
     repository: ClaimRepository = Depends(get_claim_repository),
-    storage: DocumentStorageBackend = Depends(get_storage_backend),
     agent_runners: dict[AgentName, AgentRunner] | None = Depends(get_agent_runners),
 ) -> AssessmentRunResponse:
     processing_claim = repository.acquire_processing_lock(claim_id)
     documents = repository.list_documents(claim_id)
 
     try:
-        configured_runners = dict(agent_runners or {})
-
-        configured_runners.setdefault(
-            AgentName.DOCUMENT_INTELLIGENCE,
-            create_document_intelligence_runner(storage),
-        )
-
-        configured_runners.setdefault(
-            AgentName.MEDICAL_VERIFICATION,
-            create_medical_verification_runner(),
-        )
-
         updated_claim, final_state = await run_claim_assessment(
             processing_claim,
             documents,
-            agent_runners=configured_runners,
+            agent_runners=agent_runners,
         )
     except Exception:
         repository.update_claim(

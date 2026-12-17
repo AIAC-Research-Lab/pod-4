@@ -257,6 +257,13 @@ def _collect_raw_doc_entries(
     return entries
 
 
+def _unwrap_extracted_value(raw: Any) -> Any:
+    """Unwrap Member 3 ExtractedValue dicts only when status == 'extracted'."""
+    if isinstance(raw, dict) and "status" in raw and "value" in raw:
+        return raw.get("value") if raw.get("status") == "extracted" else None
+    return raw
+
+
 def _normalize_line_item(
     raw: dict[str, Any],
     *,
@@ -265,34 +272,63 @@ def _normalize_line_item(
     default_doc_name: str,
     default_invoice: str | None,
 ) -> NormalizedLineItem:
-    description = str(
+    raw_desc = _unwrap_extracted_value(
         raw.get("description")
         or raw.get("item_name")
         or raw.get("name")
         or raw.get("title")
-        or f"Line item {idx + 1}"
-    ).strip()
-    amount = parse_decimal(
+    )
+    description = str(raw_desc or f"Line item {idx + 1}").strip()
+
+    raw_amount = (
         raw.get("amount")
         if raw.get("amount") is not None
         else raw.get("total_amount", raw.get("total", raw.get("billed_amount")))
     )
-    quantity = parse_decimal(raw.get("quantity", raw.get("qty")))
-    unit_price = parse_decimal(raw.get("unit_price", raw.get("rate")))
-    service_date = parse_iso_date(
-        raw.get("service_date") or raw.get("date") or raw.get("billed_date")
+    amount = parse_decimal(_unwrap_extracted_value(raw_amount))
+    quantity = parse_decimal(
+        _unwrap_extracted_value(raw.get("quantity", raw.get("qty")))
     )
-    invoice_raw = raw.get("invoice_number") or raw.get("bill_number") or default_invoice
+    unit_price = parse_decimal(
+        _unwrap_extracted_value(raw.get("unit_price", raw.get("rate")))
+    )
+    service_date = parse_iso_date(
+        _unwrap_extracted_value(
+            raw.get("service_date") or raw.get("date") or raw.get("billed_date")
+        )
+    )
+    invoice_raw = (
+        _unwrap_extracted_value(raw.get("invoice_number") or raw.get("bill_number"))
+        or default_invoice
+    )
     invoice_number = str(invoice_raw).strip() if invoice_raw else None
-    doc_id = _parse_uuid(raw.get("document_id")) or default_doc_id
+
+    evidence = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+    doc_id = (
+        _parse_uuid(raw.get("document_id"))
+        or _parse_uuid(evidence.get("document_id"))
+        or default_doc_id
+    )
     doc_name = str(
-        raw.get("source_document") or raw.get("document_name") or default_doc_name
+        raw.get("source_document")
+        or raw.get("document_name")
+        or evidence.get("document_name")
+        or default_doc_name
     ).strip()
-    page_number = _parse_page(raw.get("page_number") or raw.get("page"))
-    section = str(raw["section"]).strip() if raw.get("section") else None
+    page_number = _parse_page(
+        raw.get("page_number") or raw.get("page") or evidence.get("page_number")
+    )
+    raw_section = raw.get("section") or evidence.get("section")
+    section = str(raw_section).strip() if raw_section else None
 
     default_quote = f"{description}: {amount}" if amount is not None else description
-    quote = str(raw.get("quote") or raw.get("raw_text") or default_quote).strip()
+    quote = str(
+        raw.get("quote")
+        or evidence.get("quote")
+        or raw.get("raw_line")
+        or raw.get("raw_text")
+        or default_quote
+    ).strip()
 
     return NormalizedLineItem(
         item_id=str(raw.get("item_id") or f"{doc_name}#item-{idx + 1}"),
@@ -344,7 +380,8 @@ def normalize_documents_for_anomalies(
         )
 
         raw_hash = (
-            merged.get("file_hash")
+            getattr(doc_obj, "file_hash", None)
+            or merged.get("file_hash")
             or merged.get("sha256")
             or merged.get("document_hash")
         )
@@ -376,7 +413,21 @@ def normalize_documents_for_anomalies(
                 merged.get("total_amount", merged.get("bill_total")),
             )
         )
-        stated_total = parse_decimal(raw_stated_total)
+        if raw_stated_total is None and isinstance(merged.get("bill_totals"), dict):
+            bill_totals = merged["bill_totals"]
+            for total_key in (
+                "grand_total",
+                "net_payable",
+                "total_amount",
+                "total",
+                "subtotal",
+            ):
+                if total_key in bill_totals:
+                    candidate_total = _unwrap_extracted_value(bill_totals[total_key])
+                    if candidate_total is not None:
+                        raw_stated_total = candidate_total
+                        break
+        stated_total = parse_decimal(_unwrap_extracted_value(raw_stated_total))
         parse_warnings: list[str] = []
         if raw_stated_total is not None and str(raw_stated_total).strip() and stated_total is None:
             parse_warnings.append(
@@ -395,14 +446,23 @@ def normalize_documents_for_anomalies(
                 f"Document '{doc_name}' had unparseable invoice date ({raw_invoice_date!r})."
             )
 
-        raw_adm = merged.get("admission_date")
+        stay_dates = (
+            merged.get("stay_dates")
+            if isinstance(merged.get("stay_dates"), dict)
+            else {}
+        )
+        raw_adm = _unwrap_extracted_value(
+            merged.get("admission_date") or stay_dates.get("admission_date")
+        )
         admission_date = parse_iso_date(raw_adm)
         if raw_adm is not None and str(raw_adm).strip() and admission_date is None:
             parse_warnings.append(
                 f"Document '{doc_name}' had unparseable admission date ({raw_adm!r})."
             )
 
-        raw_dis = merged.get("discharge_date")
+        raw_dis = _unwrap_extracted_value(
+            merged.get("discharge_date") or stay_dates.get("discharge_date")
+        )
         discharge_date = parse_iso_date(raw_dis)
         if raw_dis is not None and str(raw_dis).strip() and discharge_date is None:
             parse_warnings.append(
@@ -413,7 +473,7 @@ def normalize_documents_for_anomalies(
 
         default_inv = invoice_nums[0] if len(invoice_nums) == 1 else None
         raw_items: list[dict[str, Any]] = []
-        for list_key in ("line_items", "bill_items", "items"):
+        for list_key in ("line_items", "bill_items", "bill_line_items", "items"):
             candidate = merged.get(list_key)
             if isinstance(candidate, list):
                 for entry in candidate:

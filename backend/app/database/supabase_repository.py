@@ -45,17 +45,14 @@ logger = logging.getLogger(__name__)
 def create_supabase_client(settings: Settings) -> Any:
     """Create a configured Supabase client from environment settings.
 
-    Uses the server-side service role key when configured (falling back to anon key
-    only if service role is omitted), and never logs credentials.
+    Requires the server-side service role key for privileged backend operations
+    and never falls back to the anonymous key or logs credentials.
     """
     supabase_url = settings.supabase_url.strip()
-    supabase_key = (
-        settings.supabase_service_role_key.strip()
-        or settings.supabase_anon_key.strip()
-    )
+    supabase_key = settings.supabase_service_role_key.strip()
     if not supabase_url or not supabase_key:
         raise MediClaimError(
-            "Supabase is enabled but SUPABASE_URL or Supabase API key is missing.",
+            "Supabase is enabled but SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing.",
             status_code=503,
             error_code="supabase_not_configured",
         )
@@ -99,10 +96,14 @@ def _row_to_claim(row: dict[str, Any]) -> Claim:
 
 def _row_to_document(row: dict[str, Any]) -> Document:
     extracted = dict(row.get("extracted_payload") or {})
-    if row.get("file_hash") and "file_hash" not in extracted:
-        extracted["file_hash"] = row["file_hash"]
-    if row.get("size_bytes") is not None and "size_bytes" not in extracted:
-        extracted["size_bytes"] = row["size_bytes"]
+    file_hash = row.get("file_hash") or extracted.get("file_hash")
+    size_bytes = row.get("size_bytes")
+    if size_bytes is None and isinstance(extracted.get("size_bytes"), int):
+        size_bytes = extracted.get("size_bytes")
+    if file_hash and "file_hash" not in extracted:
+        extracted["file_hash"] = file_hash
+    if size_bytes is not None and "size_bytes" not in extracted:
+        extracted["size_bytes"] = size_bytes
 
     return Document.model_validate(
         {
@@ -113,6 +114,8 @@ def _row_to_document(row: dict[str, Any]) -> Document:
             "storage_bucket": row.get("storage_bucket", "claim-documents"),
             "storage_path": row["storage_path"],
             "mime_type": row.get("mime_type", "application/pdf"),
+            "file_hash": str(file_hash) if file_hash else None,
+            "size_bytes": int(size_bytes) if isinstance(size_bytes, int) else None,
             "page_count": row.get("page_count"),
             "ocr_applied": bool(row.get("ocr_applied", False)),
             "extracted_payload": extracted,
@@ -302,8 +305,16 @@ class SupabaseClaimRepository:
     def add_document(self, document: Document) -> Document:
         self.get_claim(document.claim_id)
         extracted = dict(document.extracted_payload)
-        raw_hash = extracted.get("file_hash")
-        raw_size = extracted.get("size_bytes")
+        raw_hash = document.file_hash or extracted.get("file_hash")
+        raw_size = (
+            document.size_bytes
+            if document.size_bytes is not None
+            else extracted.get("size_bytes")
+        )
+        if raw_hash and "file_hash" not in extracted:
+            extracted["file_hash"] = str(raw_hash)
+        if isinstance(raw_size, int) and "size_bytes" not in extracted:
+            extracted["size_bytes"] = raw_size
 
         payload: dict[str, Any] = {
             "id": str(document.document_id),

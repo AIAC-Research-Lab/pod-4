@@ -38,15 +38,37 @@ class PolicyExpenseRules:
     policy_document_name: str | None = None
     policy_page_reference: int | None = None
     has_policy_rules: bool = False
+    unresolved_constraints: tuple[str, ...] = ()
 
     @classmethod
     def from_state(cls, state: ClaimState) -> tuple["PolicyExpenseRules", list[str]]:
         """Parse and validate policy rules from state['policy_interpretation']."""
         raw = dict(state.get("policy_interpretation") or {})
         errors: list[str] = []
+        unresolved_constraints: list[str] = []
 
-        if not raw or raw.get("mock_mode") or raw.get("coverage_rules_interpreted") is False:
+        if not raw or raw.get("mock_mode"):
             return cls(has_policy_rules=False), errors
+
+        claim = state.get("claim")
+        claim_currency = getattr(claim, "currency", None)
+
+        # Preserve upstream unresolved items / missing clauses from Member 4 payload
+        for msg in raw.get("unresolved_items") or []:
+            if isinstance(msg, str) and msg.strip():
+                unresolved_constraints.append(msg.strip())
+        for msg in raw.get("missing_or_ambiguous_clauses") or []:
+            if isinstance(msg, str) and msg.strip():
+                unresolved_constraints.append(f"Ambiguous policy clause: {msg.strip()}")
+
+        if raw.get("coverage_rules_interpreted") is False:
+            return (
+                cls(
+                    has_policy_rules=False,
+                    unresolved_constraints=tuple(dict.fromkeys(unresolved_constraints)),
+                ),
+                errors,
+            )
 
         rules_block = raw.get("rules") if isinstance(raw.get("rules"), dict) else raw
         if not isinstance(rules_block, dict):
@@ -72,9 +94,49 @@ class PolicyExpenseRules:
                     return parsed
             return None
 
+        def _check_currency(rule_currency: Any, label: str) -> bool:
+            if not rule_currency or not claim_currency:
+                return True
+            if str(rule_currency).strip().upper() != str(claim_currency).strip().upper():
+                unresolved_constraints.append(
+                    f"{label} currency ({rule_currency}) differs from claim currency ({claim_currency}); requires human review."
+                )
+                return False
+            return True
+
         sum_insured = _read_dec(("sum_insured", "coverage_limit", "annual_limit"))
         if sum_insured is not None and sum_insured < Decimal("0.00"):
             errors.append("Policy sum_insured cannot be negative.")
+
+        # Adapt Member 4 structured coverage_rules
+        policy_doc = rules_block.get("source_document") or raw.get("source_document")
+        policy_page = rules_block.get("page_reference") or raw.get("page_reference")
+        if not policy_doc and isinstance(raw.get("source_policy_document_names"), list):
+            names = [str(n).strip() for n in raw["source_policy_document_names"] if str(n).strip()]
+            if names:
+                policy_doc = names[0]
+
+        def _capture_evidence_ref(rule_obj: dict[str, Any]) -> None:
+            nonlocal policy_doc, policy_page
+            ev_list = rule_obj.get("evidence")
+            if isinstance(ev_list, list) and ev_list and isinstance(ev_list[0], dict):
+                if not policy_doc and ev_list[0].get("document_name"):
+                    policy_doc = str(ev_list[0]["document_name"]).strip()
+                if policy_page is None and isinstance(ev_list[0].get("page_number"), int):
+                    policy_page = ev_list[0]["page_number"]
+
+        for cov in raw.get("coverage_rules") or []:
+            if not isinstance(cov, dict):
+                continue
+            _capture_evidence_ref(cov)
+            if cov.get("sum_insured") is not None and _check_currency(cov.get("currency"), "Coverage rule"):
+                parsed_si = parse_decimal(cov["sum_insured"])
+                if parsed_si is not None and parsed_si >= Decimal("0.00"):
+                    sum_insured = parsed_si if sum_insured is None else min(sum_insured, parsed_si)
+                elif parsed_si is None:
+                    unresolved_constraints.append(
+                        f"Coverage rule '{cov.get('title', 'coverage')}' has non-numeric sum_insured."
+                    )
 
         copay = _read_dec(
             ("copay_percent", "copay_pct", "co_payment_percent", "co_payment_percentage")
@@ -84,11 +146,60 @@ class PolicyExpenseRules:
         elif copay < Decimal("0.00") or copay > Decimal("100.00"):
             errors.append(f"Invalid co-payment percentage '{copay}' (must be 0-100).")
 
+        for cp in raw.get("copayments") or []:
+            if not isinstance(cp, dict):
+                continue
+            _capture_evidence_ref(cp)
+            pct = parse_decimal(cp.get("percentage"))
+            if pct is None:
+                unresolved_constraints.append(
+                    f"Co-payment rule '{cp.get('title', 'copayment')}' has no numeric percentage; requires human review."
+                )
+                continue
+            if pct < Decimal("0.00") or pct > Decimal("100.00"):
+                errors.append(f"Invalid co-payment percentage '{pct}' (must be 0-100).")
+                continue
+            if cp.get("age_threshold") is not None:
+                unresolved_constraints.append(
+                    f"Age-conditional co-payment ({pct}% for age >= {cp['age_threshold']}) cannot be verified without patient age; requires human review."
+                )
+                continue
+            applies_to = str(cp.get("applies_to") or "all_admissible_expenses").strip().lower()
+            if applies_to not in {"all_admissible_expenses", "all", "general"}:
+                unresolved_constraints.append(
+                    f"Scoped co-payment ({pct}% on '{applies_to}') requires human verification."
+                )
+                continue
+            copay = max(copay, pct)
+
         deductible = _read_dec(("deductible_amount", "deductible"))
         if deductible is None:
             deductible = Decimal("0.00")
         elif deductible < Decimal("0.00"):
             errors.append(f"Invalid negative deductible amount '{deductible}'.")
+
+        for ded in raw.get("deductibles") or []:
+            if not isinstance(ded, dict):
+                continue
+            _capture_evidence_ref(ded)
+            if not _check_currency(ded.get("currency"), "Deductible rule"):
+                continue
+            amt = parse_decimal(ded.get("amount"))
+            if amt is None:
+                unresolved_constraints.append(
+                    f"Deductible rule '{ded.get('title', 'deductible')}' has no numeric amount; requires human review."
+                )
+                continue
+            if amt < Decimal("0.00"):
+                errors.append(f"Invalid negative deductible amount '{amt}'.")
+                continue
+            ded_type = str(ded.get("deductible_type") or "unspecified").strip().lower()
+            if ded_type == "annual_aggregate":
+                unresolved_constraints.append(
+                    f"Annual aggregate deductible ({amt:.2f}) requires prior-claims history verification."
+                )
+                continue
+            deductible = max(deductible, amt)
 
         room_limit = _read_dec(
             ("room_rent_limit_per_day", "room_rent_daily_limit", "room_rent_limit")
@@ -102,6 +213,37 @@ class PolicyExpenseRules:
                     room_limit = _q(sum_insured * (room_pct / Decimal("100")))
         elif room_limit < Decimal("0.00"):
             errors.append(f"Invalid negative room_rent_limit_per_day '{room_limit}'.")
+
+        prop_deduction = bool(
+            rules_block.get("proportionate_deduction_enabled")
+            or raw.get("proportionate_deduction_enabled")
+            or False
+        )
+
+        for rr in raw.get("room_rent_limits") or []:
+            if not isinstance(rr, dict):
+                continue
+            _capture_evidence_ref(rr)
+            if rr.get("proportionate_deduction_applicable") is True:
+                prop_deduction = True
+            if not _check_currency(rr.get("currency"), "Room rent rule"):
+                continue
+            daily_amt = parse_decimal(rr.get("daily_limit_amount"))
+            daily_pct = parse_decimal(rr.get("daily_limit_percent_of_sum_insured"))
+            if daily_amt is not None and daily_amt >= Decimal("0.00"):
+                room_limit = daily_amt if room_limit is None else min(room_limit, daily_amt)
+            elif daily_pct is not None and daily_pct >= Decimal("0.00"):
+                if sum_insured is not None:
+                    derived = _q(sum_insured * (daily_pct / Decimal("100")))
+                    room_limit = derived if room_limit is None else min(room_limit, derived)
+                else:
+                    unresolved_constraints.append(
+                        f"Room rent limit ({daily_pct}% of sum insured) could not be resolved because sum_insured is missing."
+                    )
+            else:
+                unresolved_constraints.append(
+                    f"Room rent rule '{rr.get('title', 'room_rent')}' has no numeric daily limit; requires human review."
+                )
 
         raw_sublimits = (
             rules_block.get("category_sublimits")
@@ -129,30 +271,75 @@ class PolicyExpenseRules:
                     canonical_cat = str(raw_cat).strip().lower()
                 sublimits[canonical_cat] = _q(cap)
 
+        for sl in raw.get("sub_limits") or []:
+            if not isinstance(sl, dict):
+                continue
+            _capture_evidence_ref(sl)
+            if not _check_currency(sl.get("currency"), f"Sub-limit '{sl.get('item_or_procedure', '')}'"):
+                continue
+            item_name = str(sl.get("item_or_procedure") or sl.get("title") or "").strip()
+            cap = parse_decimal(sl.get("max_amount"))
+            pct = parse_decimal(sl.get("max_percentage_of_sum_insured"))
+            if cap is None and pct is not None:
+                if sum_insured is not None:
+                    cap = _q(sum_insured * (pct / Decimal("100")))
+                else:
+                    unresolved_constraints.append(
+                        f"Sub-limit for '{item_name}' ({pct}% of sum insured) cannot be resolved without sum_insured."
+                    )
+                    continue
+            if cap is None:
+                unresolved_constraints.append(
+                    f"Sub-limit for '{item_name}' has no numeric cap; requires human review."
+                )
+                continue
+            if cap < Decimal("0.00"):
+                errors.append(f"Policy sublimit for '{item_name}' cannot be negative: {cap}.")
+                continue
+            canonical_cat = classify_line_item_category(item_name, item_name)
+            if canonical_cat == "other":
+                unresolved_constraints.append(
+                    f"Procedure/condition sub-limit '{item_name}' ({cap:.2f}) requires human review to match against billed diagnosis/items."
+                )
+            else:
+                existing = sublimits.get(canonical_cat)
+                sublimits[canonical_cat] = _q(cap) if existing is None else min(existing, _q(cap))
+
         raw_exclusions = rules_block.get("exclusions") or raw.get("exclusions") or []
         exclusions: list[str] = []
         if isinstance(raw_exclusions, list):
             for entry in raw_exclusions:
                 if isinstance(entry, dict):
-                    term = entry.get("item") or entry.get("name") or entry.get("category")
-                    if term:
-                        exclusions.append(normalize_text_key(str(term)))
+                    _capture_evidence_ref(entry)
+                    excluded_list = entry.get("excluded_items_or_conditions")
+                    if isinstance(excluded_list, list) and excluded_list:
+                        for cond in excluded_list:
+                            if isinstance(cond, str) and cond.strip():
+                                exclusions.append(normalize_text_key(cond))
+                    else:
+                        term = (
+                            entry.get("item")
+                            or entry.get("name")
+                            or entry.get("title")
+                            or entry.get("category")
+                        )
+                        if term:
+                            exclusions.append(normalize_text_key(str(term)))
                 elif isinstance(entry, str) and entry.strip():
                     exclusions.append(normalize_text_key(entry))
+
+        waiting_periods = raw.get("waiting_periods") or []
+        if isinstance(waiting_periods, list) and waiting_periods:
+            unresolved_constraints.append(
+                f"Policy contains {len(waiting_periods)} waiting period clause(s); applicability requires human verification against policy inception date."
+            )
 
         waiting_excluded = bool(
             rules_block.get("waiting_period_excluded")
             or raw.get("waiting_period_excluded")
             or False
         )
-        prop_deduction = bool(
-            rules_block.get("proportionate_deduction_enabled")
-            or raw.get("proportionate_deduction_enabled")
-            or False
-        )
 
-        policy_doc = rules_block.get("source_document") or raw.get("source_document")
-        policy_page = rules_block.get("page_reference") or raw.get("page_reference")
         page_int = int(policy_page) if isinstance(policy_page, int) and policy_page >= 1 else None
 
         has_rules = bool(
@@ -180,6 +367,7 @@ class PolicyExpenseRules:
                 policy_document_name=str(policy_doc).strip() if policy_doc else None,
                 policy_page_reference=page_int,
                 has_policy_rules=has_rules,
+                unresolved_constraints=tuple(dict.fromkeys(unresolved_constraints)),
             ),
             errors,
         )
@@ -257,6 +445,7 @@ def calculate_provisional_expenses(
             "expense was not calculated."
         ]
         unresolved.extend(inputs.parse_warnings)
+        unresolved.extend(rules.unresolved_constraints)
         return ExpenseCalculationOutcome(
             calculation_status="not_calculated",
             provisional_eligible_amount=None,
@@ -300,8 +489,8 @@ def calculate_provisional_expenses(
     deductions: list[ExpenseDeduction] = []
     duplicate_items: list[CategorizedExpenseItem] = []
     excluded_items: list[CategorizedExpenseItem] = []
-    warnings: list[str] = list(inputs.parse_warnings)
-    unresolved: list[str] = list(inputs.parse_warnings)
+    warnings: list[str] = list(inputs.parse_warnings) + list(rules.unresolved_constraints)
+    unresolved: list[str] = list(inputs.parse_warnings) + list(rules.unresolved_constraints)
 
     if not rules.has_policy_rules:
         msg = (
