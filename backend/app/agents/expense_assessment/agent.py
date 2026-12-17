@@ -113,6 +113,43 @@ def _build_findings(
             )
         )
 
+    cmp = outcome.room_rent_comparison
+    if cmp and cmp.get("within_limit"):
+        room_items = [item for item in inputs.items if item.category == "room_rent"]
+        room_ev = [
+            EvidenceReference(
+                document_id=item.document_id,
+                document_name=item.document_name,
+                page_number=item.page_number or 1,
+                section=item.section or "room_rent",
+                quote=item.quote,
+            )
+            for item in room_items[:2]
+        ]
+        src_doc = (
+            room_items[0].document_name
+            if room_items
+            else (rules.policy_document_name or first_item.document_name)
+        )
+        findings.append(
+            Finding(
+                agent_name=AgentName.EXPENSE_ASSESSMENT,
+                category="room_rent_within_limit",
+                description=(
+                    f"Daily room rent ({cmp['effective_daily_rate']} {currency}/day across "
+                    f"{cmp['stay_days']} day(s) = {cmp['billed_total']} {currency}) is within "
+                    f"the policy daily limit ({cmp['policy_daily_limit']} {currency}/day = "
+                    f"{cmp['allowed_total']} {currency}); no room rent deduction applied."
+                ),
+                severity=FindingSeverity.INFO,
+                supporting_evidence=room_ev,
+                source_document=src_doc,
+                source_document_id=room_items[0].document_id if room_items else None,
+                page_reference=room_items[0].page_number if room_items else rules.policy_page_reference,
+                confidence=0.95,
+            )
+        )
+
     return findings
 
 
@@ -226,6 +263,7 @@ async def run(state: ClaimState) -> dict[str, Any]:
             cat: f"{amt:.2f}" for cat, amt in outcome.eligible_by_category.items()
         },
         "deductions": [ded.to_dict() for ded in outcome.deductions],
+        "room_rent_comparison": outcome.room_rent_comparison,
         "duplicate_items_deducted_count": len(outcome.duplicate_items_deducted),
         "excluded_items_count": len(outcome.excluded_items),
         "line_item_count": len(inputs.items),

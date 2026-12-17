@@ -563,17 +563,55 @@ def _verify_clinical_documentation(
                     findings.append(finding)
 
     else:
+        if discharge_diagnoses:
+            diag_names = ", ".join(item[0] for item in discharge_diagnoses)
+            diag_evidence = _entry_evidence(
+                discharge_diagnoses[0][3],
+                discharge_diagnoses[0][1],
+                discharge_diagnoses[0][2],
+            )
+            checks.append(
+                {
+                    "check": "discharge_diagnosis_extracted",
+                    "status": "extracted",
+                    "diagnoses": [item[0] for item in discharge_diagnoses],
+                }
+            )
+            finding = _create_finding(
+                category="discharge_diagnosis_documented",
+                description=(
+                    f"Extracted diagnosis from {discharge_diagnoses[0][2]}: {diag_names}. "
+                    "Cross-document diagnosis consistency could not be checked because no "
+                    "diagnostic report with extracted diagnoses was available."
+                ),
+                severity=FindingSeverity.INFO,
+                document_id=discharge_diagnoses[0][1],
+                document_name=discharge_diagnoses[0][2],
+                evidence=diag_evidence,
+                uncertainty_note=(
+                    "Cross-document comparison requires a diagnostic report; this finding "
+                    "records only what was extracted from the discharge summary."
+                ),
+            )
+            if finding:
+                findings.append(finding)
+            warnings.append(
+                f"Diagnosis extracted from discharge summary ({diag_names}), but "
+                "cross-document diagnosis consistency could not be checked because "
+                "no diagnostic report was uploaded."
+            )
+        else:
+            warnings.append(
+                "Diagnosis consistency could not be checked because "
+                "both a diagnostic report and discharge summary with "
+                "reliably extracted diagnoses were not available."
+            )
+
         checks.append(
             {
                 "check": "diagnosis_consistency",
                 "status": "insufficient_evidence",
             }
-        )
-
-        warnings.append(
-            "Diagnosis consistency could not be checked because "
-            "both a diagnostic report and discharge summary with "
-            "reliably extracted diagnoses were not available."
         )
 
     # Compare medications in prescriptions and discharge summaries.
@@ -660,17 +698,54 @@ def _verify_clinical_documentation(
                     findings.append(finding)
 
     else:
+        if discharge_medications:
+            med_names = ", ".join(item[0] for item in discharge_medications)
+            med_evidence: list[EvidenceReference] = []
+            for item in discharge_medications:
+                med_evidence.extend(_entry_evidence(item[3], item[1], item[2]))
+            checks.append(
+                {
+                    "check": "discharge_medications_extracted",
+                    "status": "extracted",
+                    "medications": [item[0] for item in discharge_medications],
+                }
+            )
+            finding = _create_finding(
+                category="discharge_medications_documented",
+                description=(
+                    f"Extracted {len(discharge_medications)} medication(s) from "
+                    f"{discharge_medications[0][2]}: {med_names}. "
+                    "Cross-document medication consistency could not be checked because no "
+                    "prescription document was available."
+                ),
+                severity=FindingSeverity.INFO,
+                document_id=discharge_medications[0][1],
+                document_name=discharge_medications[0][2],
+                evidence=med_evidence,
+                uncertainty_note=(
+                    "Cross-document comparison requires a prescription document; this finding "
+                    "records only what was extracted from the discharge summary."
+                ),
+            )
+            if finding:
+                findings.append(finding)
+            warnings.append(
+                f"Medications extracted from discharge summary ({med_names}), but "
+                "cross-document medication consistency could not be checked because "
+                "no prescription document was uploaded."
+            )
+        else:
+            warnings.append(
+                "Medication consistency could not be checked because "
+                "both a prescription and discharge summary with "
+                "reliably extracted medications were not available."
+            )
+
         checks.append(
             {
                 "check": "medication_consistency",
                 "status": "insufficient_evidence",
             }
-        )
-
-        warnings.append(
-            "Medication consistency could not be checked because "
-            "both a prescription and discharge summary with "
-            "reliably extracted medications were not available."
         )
 
     return findings, checks, warnings

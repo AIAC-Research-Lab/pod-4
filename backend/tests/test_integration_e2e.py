@@ -349,3 +349,112 @@ class TestIntegrationFixes(unittest.TestCase):
         self.assertEqual(pol_state["deductibles"][0]["amount"], "0.00")
         self.assertEqual(pol_state["room_rent_limits"][0]["daily_limit_amount"], "3000")
         self.assertEqual(pol_state["copayments"][0]["percentage"], "10")
+
+    def test_three_document_e2e_medical_verification_exclusion_scoping_and_room_rent_comparison(self) -> None:
+        """Verify 3-document E2E with discharge summary, scoped exclusion, and room rent comparison."""
+        settings = Settings(local_upload_dir=self.upload_dir, use_mock_agents=False)
+        app = create_app(settings=settings)
+        client = TestClient(app)
+
+        create_resp = client.post(
+            "/api/v1/claims",
+            json={
+                "claim_number": "SYN-REG-3DOC-001",
+                "policy_number": "POL-TEST-001",
+                "patient_reference": "PATIENT-001",
+                "hospital_name": "APOLLO TEST HOSPITAL",
+                "admission_date": "2026-12-10",
+                "discharge_date": "2026-12-13",
+                "claimed_amount": "45000.00",
+                "currency": "INR",
+            },
+        )
+        self.assertEqual(create_resp.status_code, 201, create_resp.text)
+        claim_id = create_resp.json()["claim_id"]
+
+        bill_pdf = _make_pdf(
+            "APOLLO TEST HOSPITAL\n"
+            "Admission Date: 10-Dec-2026\n"
+            "Discharge Date: 13-Dec-2026\n"
+            "Description | Quantity | Rate (INR) | Amount (INR)\n"
+            "Room charges - standard private room | 3 nights | 2,500.00 | 7,500.00\n"
+            "Consultant / physician visits | 3 visits | 1,500.00 | 4,500.00\n"
+            "Nursing and hospital services | 3 days | 2,000.00 | 6,000.00\n"
+            "Diagnostic laboratory tests | 1 package | 5,500.00 | 5,500.00\n"
+            "Radiology / imaging | 1 study | 4,000.00 | 4,000.00\n"
+            "Medicines and consumables | 1 package | 8,500.00 | 8,500.00\n"
+            "Procedure and treatment charges | 1 package | 9,000.00 | 9,000.00\n"
+            "Subtotal: 45,000.00\n"
+        )
+        policy_pdf = _make_pdf(
+            "SAMPLE HEALTH INSURANCE POLICY\n"
+            "Policy Number: POL-TEST-001\n"
+            "Sum Insured: INR 500,000\n"
+            "Section 1: Room Rent Limit\n"
+            "Room rent is covered up to INR 3,000 per day.\n"
+            "Section 2: Co-payment\n"
+            "The insured bears 10% of otherwise eligible expenses on all admissible expenses.\n"
+            "Section 3: Deductible\n"
+            "No per-claim deductible applies under this sample policy.\n"
+            "Section 4: Exclusions\n"
+            "Cosmetic or elective procedures not related to treatment of an illness are excluded.\n"
+        )
+        ds_pdf = _make_pdf(
+            "APOLLO TEST HOSPITAL\n"
+            "DISCHARGE SUMMARY\n"
+            "Admission Date: 10-Dec-2026\n"
+            "Discharge Date: 13-Dec-2026\n"
+            "Treating Doctor: Dr. A. Verma, General Medicine (Reg No: MCI-0001)\n"
+            "Primary Diagnosis: Acute gastroenteritis with mild dehydration\n"
+            "Medications:\n"
+            "Tab. Ondansetron 4 mg - twice daily for 3 days\n"
+            "Tab. Ciprofloxacin 500 mg - twice daily for 5 days\n"
+        )
+
+        for doc_type, fname, content in (
+            ("hospital_bill", "synthetic_hospital_bill.pdf", bill_pdf),
+            ("policy_document", "synthetic_insurance_policy.pdf", policy_pdf),
+            ("discharge_summary", "synthetic_discharge_summary.pdf", ds_pdf),
+        ):
+            up = client.post(
+                f"/api/v1/claims/{claim_id}/documents",
+                data={"document_type": doc_type},
+                files={"file": (fname, content, "application/pdf")},
+            )
+            self.assertEqual(up.status_code, 201, up.text)
+
+        assess_resp = client.post(f"/api/v1/claims/{claim_id}/assess")
+        self.assertEqual(assess_resp.status_code, 200, assess_resp.text)
+        body = assess_resp.json()
+        report = body["report"]
+
+        self.assertTrue(report["requires_human_review"])
+        self.assertEqual(report["provisional_eligible_amount"], "40500.00")
+
+        # 1. Medical Verification extracted discharge diagnosis & medications and clearly noted missing docs
+        mv_status = body["agent_statuses"]["medical_verification"]
+        mv_checks = {c["check"]: c for c in mv_status["data"]["checks"]}
+        self.assertEqual(mv_checks["discharge_diagnosis_extracted"]["status"], "extracted")
+        self.assertIn("Acute gastroenteritis with mild dehydration", mv_checks["discharge_diagnosis_extracted"]["diagnoses"])
+        self.assertEqual(mv_checks["discharge_medications_extracted"]["status"], "extracted")
+        self.assertEqual(len(mv_checks["discharge_medications_extracted"]["medications"]), 2)
+        self.assertEqual(mv_checks["diagnosis_consistency"]["status"], "insufficient_evidence")
+        self.assertEqual(mv_checks["medication_consistency"]["status"], "insufficient_evidence")
+        self.assertTrue(any("no diagnostic report was uploaded" in w.lower() for w in mv_status["warnings"]))
+        self.assertTrue(any("no prescription document was uploaded" in w.lower() for w in mv_status["warnings"]))
+
+        # 2. Exclusion finding is scoped & informational (not a MEDIUM claim-level exclusion)
+        excl_findings = [f for f in report["findings"] if f["category"] == "exclusion"]
+        self.assertEqual(len(excl_findings), 1)
+        self.assertEqual(excl_findings[0]["severity"], "info")
+        self.assertNotIn("SAMPLE HEALTH INSURANCE POLICY", excl_findings[0]["description"])
+
+        # 3. Room rent comparison is explicitly recorded and zero deduction applied
+        cmp = report["expense_breakdown"]["room_rent_comparison"]
+        self.assertTrue(cmp["within_limit"])
+        self.assertEqual(cmp["effective_daily_rate"], "2500.00")
+        self.assertEqual(cmp["policy_daily_limit"], "3000.00")
+        self.assertEqual(cmp["deduction_applied"], "0.00")
+        self.assertTrue(
+            any(f["category"] == "room_rent_within_limit" and f["severity"] == "info" for f in report["findings"])
+        )

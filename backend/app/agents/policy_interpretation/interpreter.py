@@ -230,12 +230,27 @@ def _interpret_exclusion_chunk(
     chunk: PolicySectionChunk, index: int
 ) -> tuple[ExclusionRule, list[str]]:
     text = chunk.text
-    lower = text.lower()
+    scoped = _extract_scoped_segments(
+        text,
+        (
+            "exclusion",
+            "exclusions",
+            "excluded",
+            "not covered",
+            "not payable",
+            "cosmetic",
+            "elective",
+            "outpatient",
+            "outside the policy period",
+        ),
+    )
+    lower = scoped.lower()
     excluded_items: list[str] = []
 
     for candidate in (
         "cosmetic surgery",
         "cosmetic",
+        "elective procedures",
         "experimental treatment",
         "experimental",
         "unproven",
@@ -246,12 +261,14 @@ def _interpret_exclusion_chunk(
         "substance abuse",
         "congenital",
         "non-payable",
+        "outpatient",
+        "outside the policy period",
     ):
         if candidate in lower and candidate not in excluded_items:
             excluded_items.append(candidate)
 
     if not excluded_items:
-        first_sentence = re.split(r"[.;\n]", text)[0].strip()
+        first_sentence = re.split(r"[.;\n]", scoped)[0].strip()
         if first_sentence:
             excluded_items.append(first_sentence[:140])
 
@@ -262,13 +279,14 @@ def _interpret_exclusion_chunk(
     rule = ExclusionRule(
         rule_id=f"excl-{index}",
         title=chunk.section_title or "Policy Exclusion Clause",
-        clause_text=text,
+        clause_text=scoped if len(scoped) < len(text) else text,
         evidence=_build_evidence_list(chunk),
         confidence=_chunk_confidence(chunk, 0.85),
         excluded_items_or_conditions=excluded_items,
         is_permanent_exclusion=is_permanent,
         applicability_notes=(
-            "Check claim diagnoses and billed items against this exclusion clause."
+            "Unverified policy exclusion clause; check billed items and clinical records "
+            "before treating as a claim-level exclusion."
         ),
     )
     return rule, []
@@ -867,7 +885,7 @@ async def interpret_retrieved_clauses(
         rule, amb = _interpret_exclusion_chunk(chunk, idx)
         exclusions.append(rule)
         missing_or_ambiguous.extend(amb)
-        findings.append(_build_finding_from_rule(rule, FindingSeverity.MEDIUM))
+        findings.append(_build_finding_from_rule(rule, FindingSeverity.INFO))
 
     for idx, chunk in enumerate(room_rent_chunks, start=1):
         rule, amb = _interpret_room_rent_chunk(chunk, idx, default_currency)

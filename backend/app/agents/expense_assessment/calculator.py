@@ -415,6 +415,7 @@ class ExpenseCalculationOutcome:
     unresolved_items: tuple[str, ...]
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
+    room_rent_comparison: dict[str, Any] | None = None
 
 
 def calculate_provisional_expenses(
@@ -606,6 +607,7 @@ def calculate_provisional_expenses(
                 eligible_by_category[cat] = Decimal("0.00")
 
     # 4. Room rent daily cap (and optional proportionate deduction)
+    room_rent_comparison: dict[str, Any] | None = None
     if (
         rules.room_rent_limit_per_day is not None
         and eligible_by_category["room_rent"] > Decimal("0.00")
@@ -636,6 +638,8 @@ def calculate_provisional_expenses(
         else:
             allowed_room = _q(rules.room_rent_limit_per_day * Decimal(stay_days))
             billed_room = eligible_by_category["room_rent"]
+            effective_daily = _q(billed_room / Decimal(stay_days))
+            excess = Decimal("0.00")
             if billed_room > allowed_room:
                 excess = _q(billed_room - allowed_room)
                 eligible_by_category["room_rent"] = allowed_room
@@ -683,6 +687,18 @@ def calculate_provisional_expenses(
                                         requires_human_review=True,
                                     )
                                 )
+
+            room_rent_comparison = {
+                "policy_daily_limit": f"{rules.room_rent_limit_per_day:.2f}",
+                "stay_days": stay_days,
+                "allowed_total": f"{allowed_room:.2f}",
+                "billed_total": f"{billed_room:.2f}",
+                "effective_daily_rate": f"{effective_daily:.2f}",
+                "within_limit": billed_room <= allowed_room,
+                "deduction_applied": f"{excess:.2f}",
+                "policy_document": rules.policy_document_name,
+                "policy_page": rules.policy_page_reference,
+            }
 
     # 5. Category sub-limits
     for cat, sublimit in sorted(rules.category_sublimits.items()):
@@ -778,4 +794,5 @@ def calculate_provisional_expenses(
         unresolved_items=tuple(dict.fromkeys(unresolved)),
         warnings=tuple(dict.fromkeys(warnings)),
         errors=(),
+        room_rent_comparison=room_rent_comparison,
     )
