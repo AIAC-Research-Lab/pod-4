@@ -120,6 +120,10 @@ async def upload_claim_document(
         content=content,
     )
 
+    extracted_payload: dict[str, object] = {"size_bytes": stored.size_bytes}
+    if stored.file_hash:
+        extracted_payload["file_hash"] = stored.file_hash
+
     document = Document(
         claim_id=claim_id,
         document_type=document_type,
@@ -127,6 +131,9 @@ async def upload_claim_document(
         storage_bucket=stored.storage_bucket,
         storage_path=stored.storage_path,
         mime_type=stored.mime_type,
+        file_hash=stored.file_hash or None,
+        size_bytes=stored.size_bytes,
+        extracted_payload=extracted_payload,
     )
     saved_doc = repository.add_document(document)
     return DocumentUploadResponse(

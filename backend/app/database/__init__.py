@@ -5,6 +5,14 @@ from app.database.storage import (
     DocumentStorageBackend,
     LocalTemporaryStorage,
     StoredDocumentResult,
+    SupabaseDocumentStorage,
+    compute_sha256,
+)
+from app.database.supabase_repository import (
+    SupabaseClaimRepository,
+    create_repository,
+    create_storage_backend,
+    create_supabase_client,
 )
 
 __all__ = [
@@ -13,4 +21,10 @@ __all__ = [
     "InMemoryClaimRepository",
     "LocalTemporaryStorage",
     "StoredDocumentResult",
+    "SupabaseClaimRepository",
+    "SupabaseDocumentStorage",
+    "compute_sha256",
+    "create_repository",
+    "create_storage_backend",
+    "create_supabase_client",
 ]
